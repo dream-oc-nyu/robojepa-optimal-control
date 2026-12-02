@@ -25,6 +25,11 @@ Environment variables:
     PLAN_LOSS         the cost they descend: l2 (default), the view-weighted mean squared feature error, smooth for
                       L-BFGS's line search; or l1, J itself. Either way they pick and report candidates by J (l1),
                       the cost cem() minimizes, so that the planners stay comparable
+    cem_lbfgs (the hybrid: a short CEM, then L-BFGS from its result; the lbfgs settings above apply, but not
+    PLAN_INIT_STD):
+    PLAN_CEM_ITERS    CEM iterations per planning call (default 3; the official CEM runs 15 at the first call, 10 after)
+    PLAN_CEM_BATCHES  CEM sample batches per iteration (default the client's num_batches: with SAMPLES x NUM_BATCHES)
+    PLAN_CEM_STD_SCALE  the L-BFGS candidates are drawn around CEM's final mean with its final std times this (default 1)
 
 Every planning call of a known setup seed first seeds Python's, numpy's and torch's generators from (seed, step,
 PLAN_SEED_OFFSET) (make_planner), so the random samples depend on the call alone, not on what the process ran
@@ -217,12 +222,45 @@ def _from_ball(X, r):
     return y / torch.sqrt(1 - (y * y).sum(-1, keepdim=True))
 
 
-def _grad_planner(method):
+def _init_warm(world_model, wm_state, goal_features, kw, R, K):
+    """The gradient planners' start: cem()'s initial mean (the previous plan, shifted, padded with zeros) and K-1
+    Gaussian perturbations of it (std PLAN_INIT_STD)."""
+    std0 = _env("PLAN_INIT_STD", float(kw.get("robot_init_std", 0.05)))
+    warm = torch.zeros(R, 3)
+    prev = kw.get("prev_actions")
+    if prev is not None:
+        n = min(len(prev), R)
+        warm[:n] = prev[:n, :3].float().cpu()
+    X0 = warm.expand(K, R, 3).clone()
+    X0[1:] += std0 * torch.randn(K - 1, R, 3)  # the generators are seeded per call (make_planner)
+    return X0
+
+
+def _init_cem(world_model, wm_state, goal_features, kw, R, K):
+    """The hybrid's start: PLAN_CEM_ITERS iterations of the official cem() (default 3, with the client's samples, or
+    PLAN_CEM_BATCHES batches of them), then CEM's final mean and K-1 Gaussian draws around it with CEM's final
+    per-step std (times PLAN_CEM_STD_SCALE, default 1). Candidate 0 is CEM's plan, so J_warm is the J of CEM's plan and
+    J_best what the descent made of it."""
+    global ROLLOUTS
+    ckw = dict(kw, cem_steps=_env("PLAN_CEM_ITERS", 3))
+    if "PLAN_CEM_BATCHES" in os.environ:
+        ckw["num_batches"] = _env("PLAN_CEM_BATCHES", 1)
+    _, means, stds = _cem(world_model, wm_state, goal_features, **ckw)
+    ROLLOUTS += ckw["cem_steps"] * ckw.get("samples", 100) * ckw.get("num_batches", 1) * ckw.get("world_size", 1)
+    mean = means[-1][:R, :3].float().cpu()
+    std = stds[-1][:R, :3].float().cpu() * _env("PLAN_CEM_STD_SCALE", 1.0)
+    X0 = mean.expand(K, R, 3).clone()
+    X0[1:] += std * torch.randn(K - 1, R, 3)
+    EXTRA.update(cem_iters=ckw["cem_steps"], cem_std=round(float(std.mean()), 5))
+    return X0
+
+
+def _grad_planner(method, init=_init_warm):
     """Gradient-based shooting: minimize PLAN_LOSS (default the squared-error J2) over the translations of the plan,
-    X [K, R, 3], by Adam or L-BFGS, through the predictor. K candidates start from cem()'s initial mean (the previous plan, shifted, padded with zeros) and K-1
-    Gaussian perturbations of it; the per-step norm bound is built in (_to_ball). The plan returned is the lowest-J
-    candidate seen at any evaluation (by J, the l1 cost, whatever the loss). With L-BFGS the K candidates are one problem
-    (their losses summed), sharing curvature
+    X [K, R, 3], by Adam or L-BFGS, through the predictor. The K candidates start from init(): by default cem()'s
+    initial mean and K-1 perturbations of it (_init_warm); for the hybrid, a short run of CEM (_init_cem). The per-step
+    norm bound is built in (_to_ball). The plan returned is the lowest-J candidate seen at any evaluation (by J, the l1
+    cost, whatever the loss). With L-BFGS the K candidates are one problem (their losses summed), sharing curvature
     estimates and line searches; with Adam they are independent (per-coordinate steps)."""
 
     def plan(world_model, wm_state, goal_features, **kw):
@@ -238,16 +276,9 @@ def _grad_planner(method):
         K = _env("PLAN_K", 8)
         iters = _env("PLAN_ITERS", 10 if method == "lbfgs" else 20)
         lr = _env("PLAN_LR", 1.0 if method == "lbfgs" else 0.1)
-        std0 = _env("PLAN_INIT_STD", float(kw.get("robot_init_std", 0.05)))
         chunk, scale, fp32 = _env("PLAN_GRAD_CHUNK", 4), _env("PLAN_LOSS_SCALE", 4096.0), _env("PLAN_FP32", 0)
 
-        warm = torch.zeros(R, 3)
-        prev = kw.get("prev_actions")
-        if prev is not None:
-            n = min(len(prev), R)
-            warm[:n] = prev[:n, :3].float().cpu()
-        X0 = warm.expand(K, R, 3).clone()
-        X0[1:] += std0 * torch.randn(K - 1, R, 3)  # the generators are seeded per call (make_planner)
+        X0 = init(world_model, wm_state, goal_features, kw, R, K)
         U = _from_ball(X0, r).to(dev).requires_grad_(True)
 
         best_J, best_X = torch.full((K,), math.inf), X0.clone()
@@ -317,7 +348,8 @@ def _grad_planner(method):
     return plan
 
 
-PLANNERS = {"cem": _cem, "adam": _grad_planner("adam"), "lbfgs": _grad_planner("lbfgs")}
+PLANNERS = {"cem": _cem, "adam": _grad_planner("adam"), "lbfgs": _grad_planner("lbfgs"),
+            "cem_lbfgs": _grad_planner("lbfgs", init=_init_cem)}
 
 
 # ── the wrapper run_client.py installs as mpc_utils.cem ───────────────────────────────────────────────

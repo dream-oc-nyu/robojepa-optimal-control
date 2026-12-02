@@ -76,9 +76,14 @@ export PLANNER=${PLANNER:-cem}
 if [ "$PLANNER" = cem ]; then
   TAG=${TAG:-${PLANNER}_${SAMPLES}x${NUM_BATCHES}_${CEM_ITERS}-${STEP_CEM}}
 else  # adam, lbfgs: candidates and iterations (planners.py; the defaults set here so that the tag names them)
-  PLAN_K=${PLAN_K:-8}; [ "$PLANNER" = lbfgs ] && PLAN_ITERS=${PLAN_ITERS:-10} || PLAN_ITERS=${PLAN_ITERS:-20}
+  PLAN_K=${PLAN_K:-8}; [ "$PLANNER" = adam ] && PLAN_ITERS=${PLAN_ITERS:-20} || PLAN_ITERS=${PLAN_ITERS:-10}
   export PLAN_K PLAN_ITERS
-  TAG=${TAG:-${PLANNER}_k${PLAN_K}_it${PLAN_ITERS}}
+  if [ "$PLANNER" = cem_lbfgs ]; then  # the hybrid: PLAN_CEM_ITERS of CEM, then L-BFGS
+    PLAN_CEM_ITERS=${PLAN_CEM_ITERS:-3}; export PLAN_CEM_ITERS
+    TAG=${TAG:-cem${PLAN_CEM_ITERS}_lbfgs_k${PLAN_K}_it${PLAN_ITERS}}
+  else
+    TAG=${TAG:-${PLANNER}_k${PLAN_K}_it${PLAN_ITERS}}
+  fi
 fi
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # the repo root
 : "${REPO:?set REPO to the robo_jepa clone}" "${MODELS:?set MODELS to the checkpoint folder}" "${OUT:?set OUT}"
