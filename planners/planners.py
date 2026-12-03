@@ -30,6 +30,16 @@ Environment variables:
     PLAN_CEM_ITERS    CEM iterations per planning call (default 3; the official CEM runs 15 at the first call, 10 after)
     PLAN_CEM_BATCHES  CEM sample batches per iteration (default the client's num_batches: with SAMPLES x NUM_BATCHES)
     PLAN_CEM_STD_SCALE  the L-BFGS candidates are drawn around CEM's final mean with its final std times this (default 1)
+    execution feedback, any planner (Feedback):
+    PLAN_RHO          1 (default): log rho, realized over predicted decrease of J for each executed step; 0: off
+    PLAN_RHO_MIN_DJ   rho is undefined (null) when the predicted decrease is at most this (default 1e-5)
+    PLAN_TR           1: a trust radius from rho sets each call's maxnorm (default 0: maxnorm fixed, actions unchanged)
+    PLAN_TR_R0        initial radius per episode, m (default 0.05)
+    PLAN_TR_MIN       smallest radius, m (default 0.005); the largest is the client's maxnorm
+    PLAN_TR_ETA1, PLAN_TR_ETA2   shrink below ETA1 (default 0.25), grow above ETA2 (default 0.75) if the step was at
+                      the boundary (|u0| >= 0.9 radius)
+    PLAN_TR_SHRINK, PLAN_TR_GROW  factors (default 0.5, 2)
+    PLAN_TR_STD       1 (default): robot_init_std scaled by radius / maxnorm, so the sampling spread follows the radius
 
 Every planning call of a known setup seed first seeds Python's, numpy's and torch's generators from (seed, step,
 PLAN_SEED_OFFSET) (make_planner), so the random samples depend on the call alone, not on what the process ran
@@ -352,6 +362,87 @@ PLANNERS = {"cem": _cem, "adam": _grad_planner("adam"), "lbfgs": _grad_planner("
             "cem_lbfgs": _grad_planner("lbfgs", init=_init_cem)}
 
 
+# ── feedback from execution: rho and a trust radius across planning calls ─────────────────────────────
+#
+# After the action of call t-1 is executed, call t compares the realized decrease of J with the one the model
+# predicted for that action:
+#     dJ_real = J(z_{t-1}) - J(z_t)                   z = the encoded observation (wm_state.features[:, -1])
+#     dJ_pred = J(P(z_{t-1}, 0)) - J(P(z_{t-1}, u0))   u0 the executed action, 0 the zero action
+#     rho     = dJ_real / dJ_pred
+# dJ_pred is measured against the zero action's prediction, not against J(z_{t-1}): predicted latents are not
+# encoded ones (the 22M study found them contracted, with a cost drop toward any goal), so a predicted J and an
+# encoded J differ by an offset that has nothing to do with the action. It costs one rollout per call
+# (feedback_rollouts in PLAN_LOG, not counted in rollouts).
+#
+# PLAN_TR=1 turns rho into a trust radius Delta on the per-step translation: each call gets kw["maxnorm"] = Delta,
+# which every planner here reads as its norm bound (cem projects its samples onto that ball, the gradient planners map
+# into it), so the search itself is restricted, not only the executed action. Per episode, Delta starts at
+# PLAN_TR_R0 and after every executed step:
+#     rho < ETA1                          -> Delta * SHRINK
+#     rho > ETA2 and |u0| >= 0.9 Delta    -> Delta * GROW
+#     otherwise, or rho undefined         -> Delta
+# within [PLAN_TR_MIN, the client's maxnorm]. rho is undefined when dJ_pred <= PLAN_RHO_MIN_DJ: the model predicted
+# no progress for u0, so the ratio says nothing about the model's step-length error (hold, don't shrink).
+
+
+class Feedback:
+    """Per-episode state of the rho measurement and the trust radius."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.prev = None  # the previous call: J of its encoded observation, its dJ_pred, |u0| and Delta
+        self.radius = None
+
+    @staticmethod
+    def encoded_J(problem, wm_state):
+        z = wm_state.features[:, -1].flatten(2, 4).float().to(problem.device)  # [1, V, D], the latest observation
+        return problem.score.J(z).item()
+
+    @staticmethod
+    def predicted_dJ(problem, J_u0):
+        """J(P(z, 0)) - J(P(z, u0)), given J_u0 = J(P(z, u0)); one extra rollout (uncounted in rollouts)."""
+        F0 = problem.features(torch.zeros(1, 1, 3, device=problem.device), count=False)
+        return problem.score.J(F0).item() - J_u0
+
+    def before(self, J_now, kw):
+        """rho of the previous step and, with PLAN_TR=1, this call's radius (written into kw). Returns the log fields."""
+        rec = dict(J_obs=J_now)
+        rho = None
+        if self.prev is not None:
+            dJ_real = self.prev["J_obs"] - J_now
+            rec.update(dJ_real_prev=dJ_real, dJ_pred_prev=self.prev["dJ_pred"])
+            if self.prev["dJ_pred"] > _env("PLAN_RHO_MIN_DJ", 1e-5):
+                rho = dJ_real / self.prev["dJ_pred"]
+        rec["rho"] = rho
+        if _env("PLAN_TR", 0):
+            hi = float(kw.get("maxnorm", 0.05))
+            lo = min(_env("PLAN_TR_MIN", 0.005), hi)
+            if self.radius is None:
+                self.radius = min(max(_env("PLAN_TR_R0", 0.05), lo), hi)
+            elif rho is not None:
+                if rho < _env("PLAN_TR_ETA1", 0.25):
+                    self.radius *= _env("PLAN_TR_SHRINK", 0.5)
+                elif rho > _env("PLAN_TR_ETA2", 0.75) and self.prev["u0_norm"] >= 0.9 * self.prev["radius"]:
+                    self.radius *= _env("PLAN_TR_GROW", 2.0)
+                self.radius = min(max(self.radius, lo), hi)
+            if _env("PLAN_TR_STD", 1):  # the sampling spread follows the radius (cem, PLAN_INIT_STD's default)
+                kw["robot_init_std"] = float(kw.get("robot_init_std", 0.05)) * self.radius / hi
+            prev = kw.get("prev_actions")
+            if prev is not None:  # the warm start, projected into the ball (a copy: the client keeps its own)
+                prev = prev.clone()
+                n = prev[:, :3].norm(dim=-1, keepdim=True).clamp(min=1e-12)
+                prev[:, :3] = prev[:, :3] * (self.radius / n).clamp(max=1.0)
+                kw["prev_actions"] = prev
+            kw["maxnorm"] = self.radius
+            rec["tr_radius"] = self.radius
+        return rec
+
+    def after(self, J_now, dJ_pred, u0_norm):
+        self.prev = dict(J_obs=J_now, dJ_pred=dJ_pred, u0_norm=u0_norm, radius=self.radius)
+
+
 # ── the wrapper run_client.py installs as mpc_utils.cem ───────────────────────────────────────────────
 
 
@@ -366,10 +457,17 @@ def make_planner(name):
     (rollouts so far, best J so far, seconds so far)). t_start is the call's start (Unix time, s): the gaps between
     calls are the time spent outside planning (env steps, encoding).
 
+    Execution feedback (Feedback, on by default, PLAN_RHO=0 turns it off; always on with PLAN_TR=1): J of the encoded
+    observation (J_obs), the model's predicted decrease for this call's executed action against the zero action
+    (dJ_pred), and from call 1 on the previous step's realized and predicted decrease (dJ_real_prev, dJ_pred_prev) and
+    their ratio (rho, null when undefined); feedback_rollouts (1) is the extra rollout this costs. With PLAN_TR=1 also
+    the trust radius this call searched in (tr_radius).
+
     The client runs its task files in sorted(os.listdir()) order (policy_client.py), not in the order the seeds
     were listed: ts10.json before ts3.json. TASK_DIR (run_task.sh) recovers each call's seed from that order."""
     plan = PLANNERS[name]
     calls, episode = [0], [-1]
+    fb = Feedback()
     task_dir = os.environ.get("TASK_DIR")
     seeds = [int(f[2:-5]) for f in sorted(os.listdir(task_dir)) if f.endswith(".json")] if task_dir else None
 
@@ -385,6 +483,15 @@ def make_planner(name):
             torch.manual_seed(rng_seed)  # CUDA generators too
         ROLLOUTS, BACKWARDS = 0, 0
         EXTRA.clear()
+        # rho / trust radius (Feedback): needs the final goal (not sub-goal dicts) and the encoded observation
+        feedback = (_env("PLAN_RHO", 1) or _env("PLAN_TR", 0)) and not isinstance(goal_features, dict)
+        if step == 0:
+            fb.reset()
+        fb_rec = {}
+        if feedback:
+            problem = _problem(world_model, wm_state, goal_features, kw)
+            J_obs = Feedback.encoded_J(problem, wm_state)
+            fb_rec = fb.before(J_obs, kw)  # with PLAN_TR=1 this sets kw["maxnorm"] (and the init std, warm start)
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         mem_start = torch.cuda.memory_allocated()
@@ -407,6 +514,10 @@ def make_planner(name):
                    t_start=round(t, 3), seconds=round(seconds, 3), rollouts=rollouts, backwards=BACKWARDS,
                    gpu_mem_start_gb=round(mem_start / 1e9, 3), gpu_mem_peak_gb=round(mem_peak / 1e9, 3), J_exec=J_steps[-1], J_steps=J_steps,
                    action=x.flatten().tolist(), **EXTRA)
+        if feedback:
+            dJ_pred = Feedback.predicted_dJ(problem, J_steps[0])
+            fb.after(J_obs, dJ_pred, x[0].norm().item())
+            rec.update(fb_rec, dJ_pred=dJ_pred, feedback_rollouts=1)
         if name == "cem":
             # cem() returns, per iteration, the per-view reward averaged over its elites (higher is better)
             w = problem.score.w.cpu()

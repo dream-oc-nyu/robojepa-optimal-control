@@ -102,6 +102,35 @@ The gradient planners patch two parts of the official rollout while they run: it
 detached and in place, and its pose update goes through numpy. Both are restored afterwards, and the forward values
 are unchanged. Runs are tagged `<planner>_k<K>_it<iters>`, and `summarize.py` also counts their backward passes.
 
+### Feedback from execution: rho and a trust radius
+
+After each executed step, every planner's log line records how much of the predicted decrease of $J$ was realized:
+
+$$
+\rho = \frac{J(z_{t-1}) - J(z_t)}{J(P(z_{t-1}, 0)) - J(P(z_{t-1}, u_0))},
+$$
+
+with $z$ the encoded observations and $u_0$ the executed action. The predicted decrease is measured against the
+zero action's prediction, not against the encoded $J$, because predicted and encoded latents differ by an offset
+that doesn't depend on the action. This costs one extra rollout per call (`feedback_rollouts`). It is on by default
+and doesn't change the actions (`PLAN_RHO=0` turns it off).
+
+`PLAN_TR=1` turns $\rho$ into a trust radius $\Delta$ on the per-step translation. Each call is planned with
+`maxnorm` $=\Delta$, so CEM samples and the gradient planners search inside it. $\Delta$ starts at `PLAN_TR_R0`
+(5 cm) every episode, halves when $\rho <$ 0.25, doubles when $\rho >$ 0.75 and the step reached the boundary, and
+stays within [`PLAN_TR_MIN`, the client's `maxnorm`]. CEM's initial std scales with $\Delta$, and the warm start
+is projected into the ball. The thresholds and factors are environment variables, listed at the top of
+`planners/planners.py`. Runs are tagged `<tag>_tr`.
+
+```bash
+TASK=obstacle PAPER=1 PLANNER=lbfgs PLAN_TR=1 bash scripts/run_task.sh 300m 300k <seeds>
+python planners/summarize.py rho $OUT/obstacle_paper    # does rho track physical progress?
+```
+
+`summarize.py rho` lines up each step's $\rho$ with the physical decrease in distance over the same step. It
+reports how often steps with $\rho <$ 0.25 made no progress, compared with steps with $\rho \ge$ 0.25, and the rank
+correlations of the realized and predicted decreases of $J$ with physical progress.
+
 A new planner is a function with the same inputs and outputs as the official `cem()`, added to `PLANNERS` in
 `planners/planners.py` (the top of that file says how).
 

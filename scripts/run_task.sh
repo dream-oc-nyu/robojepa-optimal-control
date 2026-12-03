@@ -73,6 +73,7 @@ fi
 CEM_ITERS=${CEM_ITERS:-15}; STEP_CEM=${STEP_CEM:-10}; SAMPLES=${SAMPLES:-16}; NUM_BATCHES=${NUM_BATCHES:-64}
 CUTOFF=${CUTOFF:-20}  # CEM's elite count
 export PLANNER=${PLANNER:-cem}
+[ -n "${TAG:-}" ] && TAG_SET=1
 if [ "$PLANNER" = cem ]; then
   TAG=${TAG:-${PLANNER}_${SAMPLES}x${NUM_BATCHES}_${CEM_ITERS}-${STEP_CEM}}
 else  # adam, lbfgs: candidates and iterations (planners.py; the defaults set here so that the tag names them)
@@ -85,6 +86,9 @@ else  # adam, lbfgs: candidates and iterations (planners.py; the defaults set he
     TAG=${TAG:-${PLANNER}_k${PLAN_K}_it${PLAN_ITERS}}
   fi
 fi
+# PLAN_TR=1: the trust radius from execution feedback (planners.Feedback) sets each call's maxnorm; its runs get
+# their own folder unless TAG is given
+[ "${PLAN_TR:-0}" = 1 ] && [ -z "${TAG_SET:-}" ] && TAG=${TAG}_tr${PLAN_TR_R0:+_r$PLAN_TR_R0}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # the repo root
 : "${REPO:?set REPO to the robo_jepa clone}" "${MODELS:?set MODELS to the checkpoint folder}" "${OUT:?set OUT}"
 SWEEP=$TASK; [ "$PAPER" = 1 ] && SWEEP=${TASK}_paper
