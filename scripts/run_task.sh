@@ -72,6 +72,11 @@ else
 fi
 CEM_ITERS=${CEM_ITERS:-15}; STEP_CEM=${STEP_CEM:-10}; SAMPLES=${SAMPLES:-16}; NUM_BATCHES=${NUM_BATCHES:-64}
 CUTOFF=${CUTOFF:-20}  # CEM's elite count
+# MAXNORM: the radius of the translation search ball (m), for every planner (official scripts: 0.3). The world model
+# sees each axis as clamp(a / action_repeat / 0.05, -1, 1) per step (embodiment_preprocessing.to_canonical12_from_droid7,
+# action_repeat 2), so beyond 0.10 m per axis it cannot tell actions apart while the blocking env executes them in full;
+# MAXNORM=0.1 keeps the search inside the set of actions the model can distinguish.
+MAXNORM=${MAXNORM:-0.3}
 export PLANNER=${PLANNER:-cem}
 if [ "$PLANNER" = cem ]; then
   TAG=${TAG:-${PLANNER}_${SAMPLES}x${NUM_BATCHES}_${CEM_ITERS}-${STEP_CEM}}
@@ -114,7 +119,7 @@ done
 export TASK_DIR=$TASKS  # planners.make_planner: which seed each planning call belongs to
 VIEW_W=${VIEW_W:-0.5,0.5}  # the cost's weights of the left and the wrist camera
 { echo "seeds=$SEEDS task=$TASK paper=$PAPER steps=$TOTAL_STEPS scene=$SCENE env_flags=$TASK_FLAGS"
-  echo "embodiment=$EMBODIMENT size=$SIZE step=$STEP rollout=$ROLLOUT cem=$CEM_ITERS/$STEP_CEM samples=$SAMPLES x $NUM_BATCHES cutoff=$CUTOFF"
+  echo "embodiment=$EMBODIMENT size=$SIZE step=$STEP rollout=$ROLLOUT cem=$CEM_ITERS/$STEP_CEM samples=$SAMPLES x $NUM_BATCHES cutoff=$CUTOFF maxnorm=$MAXNORM"
   env | grep -E '^(PLANNER|PLAN_[A-Z_]+)=' | sort
   echo "VIEW_W=$VIEW_W"; } >> "$RUN/config.txt"
 
@@ -140,7 +145,7 @@ python "$HERE/planners/run_client.py" \
   --embed_dim 1664 --image_size 240 320 --use_cameras 0 1 --camera_id 0 2 \
   --embodiment_id $EMBODIMENT --task_path "$TASKS" --episodes 1 --init_ep 0 \
   --total_steps $TOTAL_STEPS --rollout $ROLLOUT --cem $CEM_ITERS --step_cem $STEP_CEM --cutoff $CUTOFF \
-  --samples $SAMPLES --num_batches $NUM_BATCHES --maxnorm 0.3 --maxgripper 0.99 \
+  --samples $SAMPLES --num_batches $NUM_BATCHES --maxnorm $MAXNORM --maxgripper 0.99 \
   --robot_init_std 0.3 --gripper_init_std 0.8 \
   --momentum_std 0.70 --momentum_mean_gripper 0.15 --momentum_std_gripper 0.45 \
   --execution_prefix 1 --closed_loop_context_len 2 --gamma 0.99 \
