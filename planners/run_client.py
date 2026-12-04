@@ -25,6 +25,24 @@ if DETERMINISTIC:
     torch.backends.cudnn.deterministic = True
     torch.use_deterministic_algorithms(True, warn_only=True)  # an op without a deterministic kernel warns
 
+# On pre-Ampere GPUs (e.g. Turing sm_75 RTX 8000), FlashAttention is unavailable and memory-efficient SDPA
+# requires equal Q/KV head counts (enable_gqa=False). Expand KV heads for 1B+ GQA predictors bit-identically.
+if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8:
+    import torch.nn.functional as _F
+
+    _orig_sdpa = _F.scaled_dot_product_attention
+    if not getattr(_orig_sdpa, "_gqa_turing_patched", False):
+        def _sdpa_turing_gqa(q, k, v, *args, enable_gqa=False, **kwargs):
+            if enable_gqa and q.shape[1] != k.shape[1]:
+                groups = q.shape[1] // k.shape[1]
+                k = k.repeat_interleave(groups, dim=1)
+                v = v.repeat_interleave(groups, dim=1)
+                enable_gqa = False
+            return _orig_sdpa(q, k, v, *args, enable_gqa=enable_gqa, **kwargs)
+
+        _sdpa_turing_gqa._gqa_turing_patched = True  # type: ignore[attr-defined]
+        _F.scaled_dot_product_attention = _sdpa_turing_gqa
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ["REPO"]
 CLIENT_DIR = os.path.join(REPO, "scripts", "deployment", "agents", "world_model")
