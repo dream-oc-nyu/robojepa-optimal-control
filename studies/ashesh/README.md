@@ -1,4 +1,6 @@
-# Ashesh — latent-model diagnostics and reach planning
+# Ashesh — latent-model diagnostics and reach planning (Nov 2026 Archive)
+
+> **Note (Dec 2026):** This folder is the earlier standalone Nov 14 snapshot. For the current **four-task integrated `Ray-GN` / `CEM→GN` planners, `22M→1B` scaling results (all 8/8 Table-I 20-setup runs), Preliminary Report 2, and reproduction commands**, see **[`findings/README.md`](../../findings/README.md)** and **[`findings/REPRODUCE.md`](../../findings/REPRODUCE.md)**.
 
 **Published 17 November 2026; experimental evidence through 14 November 2026.**
 
