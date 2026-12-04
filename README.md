@@ -70,7 +70,7 @@ METRIC=final python planners/summarize.py closed $OUT/push      # one row per ru
 | `PLANNER` | the optimizer (see Planners) |
 | `PLAN_SEED_OFFSET=k` | other random samples on the same setup |
 | `PLAN_BOX=b` | the planners search each coordinate of a step in [-b, b] metres (default 0.05 x `action_repeat`, what the model can see; for `obstacle` and `push`, whose steps reach the model unclipped, the client's `maxnorm`, 0.3); not used by `cem`; for `adam`, `lbfgs` and the `gn_planners.py` planners see the top of `planners/planners.py` |
-| `PLAN_FP32=0` | the planners roll out in fp16, as `cem` does (default 1: fp32) |
+| `PLAN_FP32=0` or `1` | 0: the planners roll out in fp16, as `cem` does; 1: in fp32 (default 1 for `cmaes`, `gd`, `gn`, `mppi`; 0 for `adam`, `lbfgs` and the `gn_planners.py` planners) |
 | `PLAN_CHUNK=n` | the planners roll out n plans at a time (default 32); smaller uses less GPU memory |
 | `DETERMINISTIC=0` | turns off the deterministic GPU kernels |
 | `METRIC=final` | `summarize.py` scores by the final reward instead of the paper's NCR |
