@@ -3,8 +3,10 @@
 
 Planners (PLANNER=<name>, see PLANNERS):
     cem      the official CEM, the baseline
-    gd       gradient descent on the central-difference gradient of J
-    gn       Gauss-Newton on the l2 residual (gn_solve)
+    gd       gradient descent on the central-difference gradient of J; with GD_SIGMA > 0 on the sampled gradient
+             of the Gaussian-smoothed J (gd_gradient)
+    gn       Gauss-Newton on the l2 residual; with GN_SIGMA > 0 its Jacobian comes from
+             Gaussian smoothing ("smoothed GN", gn_solve)
     mppi     MPPI: samples around the current plan, weighted by exp(-J / temperature)
 
 To add one, write a function with cem()'s signature, planner(world_model, wm_state, goal_features, **kw), that
@@ -26,8 +28,12 @@ Environment variables:
     PLANNER           the entry of PLANNERS to use (default cem; read by run_client.py)
     GD_LR, GD_ITERS, GD_EPS
                       gradient descent (_gradient_descent)
+    GD_SIGMA, GD_SAMPLES, GD_SIGMA_DECAY
+                      its gradient from Gaussian smoothing (off at GD_SIGMA=0)
     GN_ITERS, GN_EPS, GN_LOSS (l2 | irls), GN_STARTS
                       Gauss-Newton (_gauss_newton, gn_solve)
+    GN_SIGMA, GN_SAMPLES, GN_SIGMA_DECAY
+                      its Jacobian from Gaussian smoothing (off at GN_SIGMA=0)
     GN_STEP           clip (default): the unconstrained step, then projected; qp: the step minimized over the box
                       (box_qp)
     MPPI_SAMPLES, MPPI_ITERS, MPPI_SIGMA, MPPI_DECAY, MPPI_TEMP
@@ -204,21 +210,42 @@ def box_qp(H, g, lo, hi):
     return best.float().to(dev)
 
 
+def smoothed_jacobian(problem, x, r, sigma, samples):
+    """dr/dx of the Gaussian-smoothed residual, [n, m]: the least-squares linear fit of r over x + sigma eps_i,
+    eps_i ~ N(0, I), i = 1..samples (the linearization of the trajectory bundle method).
+    The points are not projected: beyond the box the model sees them clipped, and that flat region is part of what
+    the smoothing averages over."""
+    n = x.numel()
+    D = torch.randn(samples, n, device=x.device) * sigma
+    F = problem.features((x.flatten()[None] + D).view(samples, *x.shape))
+    dR = problem.score.residual(F) - r[None]  # [samples, m]
+    with torch.autocast("cuda", enabled=False):
+        return torch.linalg.pinv(D.double()).float() @ dR.float()  # [n, samples] @ [samples, m]
+
+
 def gn_solve(problem, x, iters, eps, loss="l2"):
     """Gauss-Newton from x. Each iteration: a central-difference Jacobian (2n rollouts), then five step sizes (the
     damping values `lams`) tried in one batch (5 rollouts); keep the best if it lowers the cost, else stop.
 
     loss="l2" minimizes ||r||^2 (Gauss-Newton proper); loss="irls" reweights by 1/|r| each iteration, i.e.
-    Gauss-Newton on the l1 objective J itself (iteratively reweighted least squares)."""
+    Gauss-Newton on the l1 objective J itself (iteratively reweighted least squares).
+    GN_SIGMA > 0: the Jacobian of the Gaussian-smoothed residual instead (smoothed_jacobian, GN_SAMPLES rollouts),
+    sigma multiplied by GN_SIGMA_DECAY after every iteration; an iteration whose best step does not lower the cost
+    keeps x and goes on at the smaller sigma (down to 1e-3) instead of stopping."""
     score = problem.score
     F = problem.features(x[None])
     r = score.residual(F)[0]
     best_J = score.J(F)[0].item()
     TRACE.append((ROLLOUTS, best_J))
     lams = torch.tensor([1e-6, 1e-3, 1e-2, 1e-1, 1.0], device=x.device)  # > 0: a coordinate can be flat
+    sigma, samples, decay = _env("GN_SIGMA", 0.0), _env("GN_SAMPLES", 32), _env("GN_SIGMA_DECAY", 0.7)
     for _ in range(iters):
-        Fp, Fm = finite_difference_features(problem, x, eps)
-        Jac = (score.residual(Fp) - score.residual(Fm)) / (2 * eps)  # [n, m], row j = dr/dx_j
+        if sigma > 0:
+            Jac = smoothed_jacobian(problem, x, r, sigma, samples)
+            sigma *= decay
+        else:
+            Fp, Fm = finite_difference_features(problem, x, eps)
+            Jac = (score.residual(Fp) - score.residual(Fm)) / (2 * eps)  # [n, m], row j = dr/dx_j
         with torch.autocast("cuda", enabled=False):  # sums over 10^6 residuals: never in fp16
             Jac, r32 = Jac.float(), r.float()
             if loss == "irls":
@@ -240,6 +267,8 @@ def gn_solve(problem, x, iters, eps, loss="l2"):
         now = score.J(F)[0] if loss == "irls" else (r**2).sum()
         k = int(cost.argmin())
         if cost[k] >= now:
+            if sigma >= 1e-3:  # smoothed: a step of the coarse model may miss; stay, retry at the smaller sigma
+                continue
             break
         x, F = cand[k], Fc[k : k + 1]
         r = score.residual(F)[0]
@@ -316,12 +345,18 @@ def _mppi(world_model, wm_state, goal_features, **kw):
     return _result(problem, x)
 
 
-# ── gradient descent on the central-difference gradient ────────────────────────────────────────────────
+# ── gradient descent on a finite-difference or smoothed gradient ───────────────────────────────────────
 
 
-def gd_gradient(problem, x, eps):
-    """(J(x), g) for gradient_descent, g shaped as x: J at x from one rollout, g by central differences at eps."""
+def gd_gradient(problem, x, eps, sigma=0.0, samples=32):
+    """(J(x), g) for gradient_descent, g shaped as x. sigma = 0: J at x from one rollout, g by central differences
+    at eps. sigma > 0: the sampled gradient of the Gaussian-smoothed J, 1/(M sigma) sum_i (J(x + sigma eps_i) - J(x))
+    eps_i with eps_i ~ N(0, I), i = 1..M = samples, J at x and at the M points in one batch."""
     score = problem.score
+    if sigma > 0:
+        E = torch.randn(samples, *x.shape, device=x.device)
+        Js = score.J(problem.features(torch.cat([x[None], x[None] + sigma * E])))
+        return Js[0].item(), ((Js[1:] - Js[0])[:, None, None] * E).mean(0) / sigma
     Fp, Fm = finite_difference_features(problem, x, eps)
     return score.J(problem.features(x[None]))[0].item(), ((score.J(Fp) - score.J(Fm)) / (2 * eps)).view_as(x)
 
@@ -332,16 +367,20 @@ def gradient_descent(world_model, wm_state, goal_features, **kw):
 
 
 def _gradient_descent(world_model, wm_state, goal_features, **kw):
-    """From the previous action, GD_ITERS iterations of: the gradient g of J at x by central differences at GD_EPS
-    (2n rollouts, + 1 for J(x)), then one step x - lr g with lr = GD_LR, projected onto the box.
+    """From the previous action, GD_ITERS iterations of: the gradient g of J at x, then one step x - lr g with
+    lr = GD_LR, projected onto the box. The gradient (gd_gradient): by central differences at GD_EPS (2n rollouts,
+    + 1 for J(x)); or, with GD_SIGMA > 0, the sampled gradient of the Gaussian-smoothed J (GD_SAMPLES + 1 rollouts),
+    sigma starting at GD_SIGMA and multiplied by GD_SIGMA_DECAY after every gradient.
     Returns the best point seen (its J is known: the next gradient's J(x))."""
     problem = _problem(world_model, wm_state, goal_features, kw)
     score = problem.score
     x = initial_x(kw.get("prev_actions"), _horizon(kw), problem.box, problem.device)
     lr, K, eps = _env("GD_LR", 0.3), _env("GD_ITERS", 10), _env("GD_EPS", 0.01)
+    sigma, samples, decay = _env("GD_SIGMA", 0.0), _env("GD_SAMPLES", 32), _env("GD_SIGMA_DECAY", 0.7)
     best_J, best_x = float("inf"), x
     for _ in range(K):
-        J0, g = gd_gradient(problem, x, eps)
+        J0, g = gd_gradient(problem, x, eps, sigma, samples)
+        sigma *= decay
         if J0 < best_J:
             best_J, best_x = J0, x
         TRACE.append((ROLLOUTS, best_J))

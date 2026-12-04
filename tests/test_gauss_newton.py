@@ -5,7 +5,7 @@
 The stub's "features" are f(x) = x + 2 x^3 per coordinate of the plan x [R, 3], scored by the real Scorer with the
 goal f(c), so the optimum is c (inside the box) for both the l2 and the l1 cost. Checks: the residual's squared norm
 is the l2 cost, finite_difference_features gives the true Jacobian, and _gauss_newton, started from the zero action,
-ends close to c with the default step, GN_STEP=qp, GN_LOSS=irls and GN_STARTS.
+ends close to c with the default step, GN_STEP=qp, GN_LOSS=irls, GN_STARTS and the smoothed Jacobian (GN_SIGMA).
 """
 
 import os
@@ -53,7 +53,7 @@ for R in (1, 3):
     assert err < 1e-3, ("finite differences", R, err)
 
     cases = {"default": {}, "GN_STEP=qp": {"GN_STEP": "qp"}, "GN_LOSS=irls": {"GN_LOSS": "irls"},
-             "GN_STARTS=2": {"GN_STARTS": "2"}}
+             "GN_STARTS=2": {"GN_STARTS": "2"}, "GN_SIGMA=0.05": {"GN_SIGMA": "0.05", "GN_ITERS": "10"}}
     for name, env in cases.items():
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)

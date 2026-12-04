@@ -4,8 +4,8 @@
 
 The stub's "features" are the actions themselves and J(x) = sum over the plan's steps of (x - c)' A (x - c), a
 quadratic with its optimum c inside the box. Checks: _gradient_descent, started from the zero action, ends close to
-c; and after a few steps it is where torch.optim.SGD is with the same learning rate (central differences are exact
-on a quadratic).
+c, with central differences and with the smoothed gradient (GD_SIGMA > 0); and after a few steps it is where
+torch.optim.SGD is with the same learning rate (central differences are exact on a quadratic).
 """
 
 import os
@@ -55,6 +55,11 @@ def solve(**env):
 
 err = (solve(GD_LR=0.3, GD_ITERS=60) - c).abs().max().item()
 print(f"reaches the optimum: max |x - c| = {err:.1e}, rollouts {planners.ROLLOUTS}")
+assert err < 0.01, err
+
+torch.manual_seed(0)
+err = (solve(GD_LR=0.3, GD_ITERS=60, GD_SIGMA=0.05, GD_SIGMA_DECAY=0.9) - c).abs().max().item()
+print(f"reaches it with the smoothed gradient: max |x - c| = {err:.1e}, rollouts {planners.ROLLOUTS}")
 assert err < 0.01, err
 
 K, lr = 6, 0.05
