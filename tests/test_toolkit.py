@@ -3,7 +3,7 @@
     REPO=<robo_jepa clone> python tests/test_toolkit.py
 
 project keeps plans inside the box and the maxnorm ball; initial_x starts from the client's previous plan; _result
-returns what cem() returns; Problem.box is 0.05 m x action_repeat unless PLAN_BOX is set.
+returns what cem() returns; Problem.box is 0.05 m x action_repeat (maxnorm with EMBODIMENT=3) unless PLAN_BOX is set.
 """
 
 import os
@@ -73,14 +73,23 @@ for R in (1, 3):
     assert all(v[-1].device.type == "cpu" for v in out), "the client expects CPU tensors"
 print("_result: ok")
 
-# Problem.box: what the model sees per coordinate, 0.05 m x action_repeat; PLAN_BOX sets it
+# Problem.box: what the model sees per coordinate, 0.05 m x action_repeat; maxnorm on the unclipped embodiment
+# (EMBODIMENT=3); PLAN_BOX sets it
 goal = torch.rand(1, 1, 2, 1, 1, 3)
 os.environ.pop("PLAN_BOX", None)
+os.environ.pop("EMBODIMENT", None)
 p = planners.Problem(None, goal, None, None, "cpu", True, 0.3, 2)
 assert abs(p.box - 0.10) < tol and p.maxnorm == 0.3, f"default box with action_repeat 2: {p.box}, expected 0.10"
 os.environ["PLAN_BOX"] = "0.3"
 p = planners.Problem(None, goal, None, None, "cpu", True, 0.3, 2)
 os.environ.pop("PLAN_BOX")
 assert abs(p.box - 0.3) < tol, f"PLAN_BOX=0.3 should set the box, got {p.box}"
+os.environ["EMBODIMENT"] = "3"
+p = planners.Problem(None, goal, None, None, "cpu", True, 0.3, 1)
+assert abs(p.box - 0.3) < tol, f"EMBODIMENT=3: the box should be maxnorm 0.3, got {p.box}"
+os.environ["EMBODIMENT"] = "2"
+p = planners.Problem(None, goal, None, None, "cpu", True, 0.3, 2)
+os.environ.pop("EMBODIMENT")
+assert abs(p.box - 0.10) < tol, f"EMBODIMENT=2: the box should stay 0.10, got {p.box}"
 print("Problem.box: ok")
 print("toolkit: ok")

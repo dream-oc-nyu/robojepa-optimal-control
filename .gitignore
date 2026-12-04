@@ -1,4 +1,14 @@
 __pycache__/
 *.pyc
 outputs/
+experiments/
+.venv/
+.pytest_cache/
 *.log
+*.aux
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.npz
+*.mp4

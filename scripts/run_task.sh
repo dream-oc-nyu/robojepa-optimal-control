@@ -70,14 +70,53 @@ else
     TASK_FLAGS="--reach_task --reach_max_distance 0.30 --reach_clear_radius 1.0"
   fi
 fi
-# the state-delta embodiment (3: obstacle, push) passes translation to the model in metres, unclipped: the only bound
-# is the client's maxnorm ball (0.3 below), so the planners search that box; the clipped embodiment (2: reach,
-# objreach) keeps planners.py's default, 0.05 m x action_repeat
-[ "$EMBODIMENT" = 3 ] && export PLAN_BOX=${PLAN_BOX:-0.3}
+# the planners' action box (planners.py, gn_planners.py) depends on the embodiment: the clipped one (2: reach,
+# objreach) sees 0.05 m x action_repeat per axis; the state-delta one (3: obstacle, push) passes translation in
+# metres, unclipped, so the only bound is the client's maxnorm ball (0.3 below)
+export EMBODIMENT
 CEM_ITERS=${CEM_ITERS:-15}; STEP_CEM=${STEP_CEM:-10}; SAMPLES=${SAMPLES:-16}; NUM_BATCHES=${NUM_BATCHES:-64}
 CUTOFF=${CUTOFF:-20}  # CEM's elite count
 export PLANNER=${PLANNER:-cem}
-TAG=${TAG:-${PLANNER}_${SAMPLES}x${NUM_BATCHES}_${CEM_ITERS}-${STEP_CEM}}
+case "$PLANNER" in
+  cem|cem_box)
+    TAG=${TAG:-${PLANNER}_${SAMPLES}x${NUM_BATCHES}_${CEM_ITERS}-${STEP_CEM}}
+    ;;
+  adam|lbfgs)  # candidates and iterations (planners.py; defaults exported so tag and config.txt name them)
+    PLAN_K=${PLAN_K:-8}
+    [ "$PLANNER" = lbfgs ] && PLAN_ITERS=${PLAN_ITERS:-10} || PLAN_ITERS=${PLAN_ITERS:-20}
+    export PLAN_K PLAN_ITERS
+    TAG=${TAG:-${PLANNER}_k${PLAN_K}_it${PLAN_ITERS}}
+    ;;
+  gn_fd)
+    [ "$ROLLOUT" -le 1 ] && _GN_DEF=6 || _GN_DEF=4
+    PLAN_GN_ITERS=${PLAN_GN_ITERS:-$_GN_DEF}
+    PLAN_FD_MODE=${PLAN_FD_MODE:-central}
+    PLAN_FD_STEP=${PLAN_FD_STEP:-0.02}
+    export PLAN_GN_ITERS PLAN_FD_MODE PLAN_FD_STEP
+    TAG=${TAG:-${PLANNER}_${PLAN_FD_MODE}_it${PLAN_GN_ITERS}}
+    ;;
+  cem_gn)
+    [ "$ROLLOUT" -le 1 ] && _GN_DEF=4 || _GN_DEF=3
+    PLAN_PROPOSAL_N=${PLAN_PROPOSAL_N:-64}
+    PLAN_TOP_M=${PLAN_TOP_M:-1}
+    PLAN_GN_ITERS=${PLAN_GN_ITERS:-$_GN_DEF}
+    export PLAN_PROPOSAL_N PLAN_TOP_M PLAN_GN_ITERS
+    TAG=${TAG:-${PLANNER}_n${PLAN_PROPOSAL_N}_m${PLAN_TOP_M}_it${PLAN_GN_ITERS}}
+    ;;
+  cem_lbfgs)
+    PLAN_PROPOSAL_N=${PLAN_PROPOSAL_N:-64}
+    PLAN_K=${PLAN_K:-4}
+    PLAN_ITERS=${PLAN_ITERS:-10}
+    export PLAN_PROPOSAL_N PLAN_K PLAN_ITERS
+    TAG=${TAG:-${PLANNER}_n${PLAN_PROPOSAL_N}_k${PLAN_K}_it${PLAN_ITERS}}
+    ;;
+  h_gn)
+    TAG=${TAG:-h_gn}
+    ;;
+  *)
+    TAG=${TAG:-${PLANNER}}
+    ;;
+esac
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # the repo root
 : "${REPO:?set REPO to the robo_jepa clone}" "${MODELS:?set MODELS to the checkpoint folder}" "${OUT:?set OUT}"
 SWEEP=$TASK; [ "$PAPER" = 1 ] && SWEEP=${TASK}_paper
@@ -124,7 +163,24 @@ python scripts/deployment/robots/robocasa/robot_env_server.py \
   --blocking_pos_tol 0.001 --blocking_max_steps 200 \
   $TASK_FLAGS > "$RUN/env_server.log" 2>&1 &
 SERVER=$!; trap 'kill $SERVER 2>/dev/null' EXIT
-sleep 45
+if [ "${FAST_SERVER_WAIT:-0}" = "1" ]; then
+  python -c "
+import socket, time, sys
+for _ in range(90):
+    s = socket.socket()
+    try:
+        s.connect(('127.0.0.1', int('$PORT')))
+        s.close()
+        time.sleep(2)
+        sys.exit(0)
+    except OSError:
+        s.close()
+        time.sleep(1)
+sys.exit(1)
+" || true
+else
+  sleep 45
+fi
 kill -0 $SERVER 2>/dev/null || { echo "env server died, see $RUN/env_server.log"; tail -20 "$RUN/env_server.log"; exit 1; }
 
 echo "== $TAG: planner=$PLANNER cem=$CEM_ITERS/$STEP_CEM samples=$SAMPLES x $NUM_BATCHES cutoff=$CUTOFF seeds=$SEEDS"
