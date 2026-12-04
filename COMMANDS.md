@@ -120,7 +120,7 @@ Useful commands: `squeue -u $USER`, `scancel <jobid>`, `tail -f robojepa_<jobid>
 
 ## 7. Gradient planners (Adam, L-BFGS)
 
-Both descend J by backpropagation through the predictor (`planners/planners.py`). Run folders are tagged
+Both descend J by backpropagation through the predictor (`planners/shooting.py`). Run folders are tagged
 `<planner>_k<K>_it<iters>`, for example `adam_k8_it20` and `lbfgs_k8_it10`.
 
 ### First: one setup, interactively
@@ -146,7 +146,7 @@ What to check:
 
 | You see | Do |
 |---|---|
-| `nonfinite` above 0 | gradients overflow or underflow in fp16: lower `PLAN_LOSS_SCALE` (default 4096) on overflow, or run in fp32 with `PLAN_FP32=1` |
+| `nonfinite` above 0 | gradients overflow or underflow: lower `PLAN_LOSS_SCALE` (default 4096) on overflow; with `PLAN_FP32=0` (fp16), go back to fp32 |
 | `J_best` equal to `J_warm` | no progress: raise `PLAN_LR` (Adam: 0.3), or check that `nonfinite` is 0 |
 | CUDA out of memory | `PLAN_GRAD_CHUNK=2`, or `1` (candidates per forward+backward pass; default 4) |
 
@@ -178,7 +178,7 @@ land in the same folder as the default run's.
 | `PLAN_INIT_STD` | the client's `robot_init_std` (0.3) | std of the perturbations |
 | `PLAN_GRAD_CHUNK` | 4 | candidates per forward+backward pass |
 | `PLAN_LOSS_SCALE` | 4096 | J is multiplied by this before the fp16 backward pass |
-| `PLAN_FP32` | 0 | 1: gradient rollouts in fp32 |
+| `PLAN_FP32` | 1 | 0: rollouts in fp16, as CEM |
 | `PLAN_HISTORY` | 20 | L-BFGS history size |
 | `PLAN_LOSS` | `l2` | the cost descended: `l2` (mean squared feature error) or `l1`. Plans are still chosen and reported by L1, as CEM's |
 

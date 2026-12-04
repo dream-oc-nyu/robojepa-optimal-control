@@ -83,11 +83,11 @@ for sz in $SIZES; do
   echo "=== [$(date -u)] MODEL SCALE: wm-$sz ($st) ==="
 
   # ── 2A. Reach PAPER=1 (H=1): Ray-GN L1 & L2 vs Budgeted CEM & Heavy CEM ──
-  PAPER=1 TASK=reach SCENE=0 PLANNER=gn_fd PLAN_LOSS=l1 PLAN_IGNORE_BOX=1 \
+  PAPER=1 TASK=reach SCENE=0 PLANNER=gn_fd PLAN_LOSS=l1 PLAN_BOX=0 \
     PLAN_FD_MODE=central PLAN_FD_STEP=0.02 PLAN_GN_ITERS=6 \
     TAG="${sz}_gn_l1_unboxed" bash scripts/run_task.sh "$sz" "$st" $REACH_SEEDS
 
-  PAPER=1 TASK=reach SCENE=0 PLANNER=gn_fd PLAN_LOSS=l2 PLAN_IGNORE_BOX=1 \
+  PAPER=1 TASK=reach SCENE=0 PLANNER=gn_fd PLAN_LOSS=l2 PLAN_BOX=0 \
     PLAN_FD_MODE=central PLAN_FD_STEP=0.02 PLAN_GN_ITERS=6 \
     TAG="${sz}_gn_l2_unboxed" bash scripts/run_task.sh "$sz" "$st" $REACH_SEEDS
 

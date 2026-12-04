@@ -1,4 +1,4 @@
-"""Comprehensive CPU unit tests for RoboJEPA planners (planners.py and gn_planners.py).
+"""Comprehensive CPU unit tests for RoboJEPA planners (planners.py, ray_gn.py, shooting.py).
 
 Run with:
     PYTHONDONTWRITEBYTECODE=1 ~/projects/fractal/.venv/bin/python -B -m unittest tests/test_planners.py -v
@@ -19,7 +19,7 @@ import unittest
 import numpy as np
 import torch
 
-from planners import gn_planners, planners
+from planners import core, planners, ray_gn, shooting
 
 
 # ── Helpers: environment isolation & mock world-model harness ──────────────────────────────────────────
@@ -273,9 +273,9 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         for k in list(os.environ.keys()):
             if k.startswith("PLAN_") or k in ("PLANNER", "EMBODIMENT", "TASK_DIR"):
                 os.environ.pop(k, None)
-        planners.ROLLOUTS = 0
-        planners.BACKWARDS = 0
-        planners.EXTRA.clear()
+        core.ROLLOUTS = 0
+        core.BACKWARDS = 0
+        core.EXTRA.clear()
 
     def tearDown(self):
         os.environ.clear()
@@ -295,10 +295,10 @@ class TestGNAndBoxPlanners(unittest.TestCase):
                     wm_state = MockWMState(pos=torch.zeros(1, 3), embodiment_id=2)
 
                     with env_override(PLAN_LOSS=loss_mode, PLAN_FD_MODE=fd_mode, PLAN_FD_STEP="0.01", PLAN_GN_ITERS="8"):
-                        planners.ROLLOUTS = 0
-                        planners.EXTRA.clear()
-                        _, means, _ = planners.PLANNERS["gn_fd"](
-                            None, wm_state, goal,
+                        core.ROLLOUTS = 0
+                        core.EXTRA.clear()
+                        _, means, _ = planners.solve(
+                            "gn_fd", None, wm_state, goal,
                             step_func=model.step, device="cpu", rollout=1,
                             maxnorm=0.30, robot_init_std=0.30, view_weights=[0.6, 0.4],
                         )
@@ -310,10 +310,10 @@ class TestGNAndBoxPlanners(unittest.TestCase):
                     # Every single evaluated stencil/trial action stayed strictly inside [-0.05, 0.05]^3
                     all_u = torch.cat(model.recorded_actions, dim=0)
                     self.assertLessEqual(float(all_u.abs().max().item()), 0.05 + 1e-6)
-                    self.assertEqual(planners.ROLLOUTS, model.rollout_count)
-                    self.assertEqual(planners.EXTRA["loss"], loss_mode)
-                    self.assertEqual(planners.EXTRA["domain"], "box(0.05)")
-                    self.assertLess(planners.EXTRA["J_best"], 1e-3)
+                    self.assertEqual(core.ROLLOUTS, model.rollout_count)
+                    self.assertEqual(core.EXTRA["loss"], loss_mode)
+                    self.assertEqual(core.EXTRA["domain"], "box(0.05)")
+                    self.assertLess(core.EXTRA["J_best"], 1e-3)
 
     def test_a_gn_fd_3d_face_constrained_box_optimum(self):
         """gn_fd hits a face-active optimum on [-0.05, 0.05]^3 within < 1 mm without leaving the box."""
@@ -330,10 +330,10 @@ class TestGNAndBoxPlanners(unittest.TestCase):
                 wm_state = MockWMState(pos=torch.zeros(1, 3), embodiment_id=2)
 
                 with env_override(PLAN_LOSS=loss_mode, PLAN_FD_MODE="central", PLAN_FD_STEP="0.02", PLAN_GN_ITERS="8"):
-                    planners.ROLLOUTS = 0
-                    planners.EXTRA.clear()
-                    _, means, _ = planners.PLANNERS["gn_fd"](
-                        None, wm_state, goal,
+                    core.ROLLOUTS = 0
+                    core.EXTRA.clear()
+                    _, means, _ = planners.solve(
+                        "gn_fd", None, wm_state, goal,
                         step_func=model.step, device="cpu", rollout=1,
                         maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
                     )
@@ -352,14 +352,14 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         J_by_loss = {}
         for loss_mode in ("l1", "l2"):
             with env_override(PLAN_LOSS=loss_mode, PLAN_FD_MODE="central", PLAN_FD_STEP="0.02", PLAN_GN_ITERS="8"):
-                planners.ROLLOUTS = 0
-                planners.EXTRA.clear()
-                planners.PLANNERS["gn_fd"](
-                    None, wm_state, goal_dense,
+                core.ROLLOUTS = 0
+                core.EXTRA.clear()
+                planners.solve(
+                    "gn_fd", None, wm_state, goal_dense,
                     step_func=model_dense.step, device="cpu", rollout=1,
                     maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
                 )
-                J_by_loss[loss_mode] = planners.EXTRA["J_best"]
+                J_by_loss[loss_mode] = core.EXTRA["J_best"]
         self.assertLess(J_by_loss["l1"], J_by_loss["l2"])
 
     # ── (b) 15D (H=5) coupled trajectory with per-step L2 ball constraints ─────────────────────────────
@@ -389,10 +389,10 @@ class TestGNAndBoxPlanners(unittest.TestCase):
                     PLAN_LOSS=loss_mode, PLAN_FD_MODE="central", PLAN_FD_STEP="0.02",
                     PLAN_GN_ITERS="6", PLAN_MAX_ROLLOUTS="250",
                 ):
-                    planners.ROLLOUTS = 0
-                    planners.EXTRA.clear()
-                    _, means, _ = planners.PLANNERS["gn_fd"](
-                        None, wm_state, goal,
+                    core.ROLLOUTS = 0
+                    core.EXTRA.clear()
+                    _, means, _ = planners.solve(
+                        "gn_fd", None, wm_state, goal,
                         step_func=model.step, device="cpu", rollout=5,
                         maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
                     )
@@ -402,9 +402,9 @@ class TestGNAndBoxPlanners(unittest.TestCase):
                 self.assertLessEqual(float(step_norms.max().item()), 0.30 + 1e-6)
                 traj_err = float((u_hat - u_target).norm().item())
                 self.assertLess(traj_err, 2e-3, f"15D {loss_mode}: traj_err={traj_err:.6f} m")
-                self.assertLess(planners.EXTRA["J_best"], 1e-3)
-                self.assertEqual(planners.EXTRA["domain"], "ball(0.3)")
-                self.assertEqual(planners.ROLLOUTS, model.rollout_count)
+                self.assertLess(core.EXTRA["J_best"], 1e-3)
+                self.assertEqual(core.EXTRA["domain"], "ball(0.3)")
+                self.assertEqual(core.ROLLOUTS, model.rollout_count)
 
     def test_b_gn_fd_15d_boundary_active_l2_ball_and_qp_speed(self):
         """Boundary-active 15D L2-ball problem enforces exact ||u_h||_2 <= 0.30 and solves QP in < 2 ms."""
@@ -424,10 +424,10 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         wm_state = MockWMState(pos=torch.zeros(1, 3), embodiment_id=3)
 
         with env_override(PLAN_LOSS="l1", PLAN_FD_MODE="central", PLAN_GN_ITERS="5", PLAN_MAX_ROLLOUTS="250"):
-            planners.ROLLOUTS = 0
-            planners.EXTRA.clear()
-            _, means, _ = planners.PLANNERS["gn_fd"](
-                None, wm_state, goal,
+            core.ROLLOUTS = 0
+            core.EXTRA.clear()
+            _, means, _ = planners.solve(
+                "gn_fd", None, wm_state, goal,
                 step_func=model.step, device="cpu", rollout=5,
                 maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
             )
@@ -436,7 +436,7 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         step_norms = u_hat.norm(dim=-1)
         self.assertLessEqual(float(step_norms.max().item()), 0.30 + 1e-6)
         self.assertGreater(float(step_norms[0].item()), 0.295)  # actively pushed onto sphere boundary
-        self.assertLess(planners.EXTRA["J_best"], 0.35 * planners.EXTRA["J_warm"])
+        self.assertLess(core.EXTRA["J_best"], 0.35 * core.EXTRA["J_warm"])
 
         # Direct speed and KKT check on 15D constrained LM subproblem
         rng = np.random.default_rng(7)
@@ -444,12 +444,12 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         H = A.T @ A
         g = rng.normal(scale=5.0, size=(15,))
         u0 = np.zeros(15)
-        domain = gn_planners.ActionDomain(kind="ball", radius=0.30, maxnorm=0.30)
+        domain = ray_gn.ActionDomain(kind="ball", radius=0.30, maxnorm=0.30)
         eigvals, eigvecs = np.linalg.eigh(H)
         eigvals = np.maximum(eigvals, 0.0)
 
         t0 = time.perf_counter()
-        d = gn_planners.solve_constrained_lm(H, g, u0, lam=0.1, domain=domain, eigvals=eigvals, eigvecs=eigvecs)
+        d = ray_gn.solve_constrained_lm(H, g, u0, lam=0.1, domain=domain, eigvals=eigvals, eigvecs=eigvecs)
         elapsed_ms = (time.perf_counter() - t0) * 1e3
         self.assertLess(elapsed_ms, 5.0, f"15D QP solve took {elapsed_ms:.3f} ms")
         self.assertTrue(domain.contains_numpy(u0 + d, tol=1e-9))
@@ -470,14 +470,14 @@ class TestGNAndBoxPlanners(unittest.TestCase):
 
         # 1. Purely local (alpha=1) gn_fd starting at 0 stays trapped in front of the wall
         with env_override(PLAN_LOSS="l1", PLAN_FD_MODE="central", PLAN_GN_ITERS="6", PLAN_GN_ALPHAS="1", PLAN_MAX_ROLLOUTS="250"):
-            planners.ROLLOUTS = 0
-            planners.EXTRA.clear()
-            _, means_local, _ = planners.PLANNERS["gn_fd"](
-                None, wm_state, goal,
+            core.ROLLOUTS = 0
+            core.EXTRA.clear()
+            _, means_local, _ = planners.solve(
+                "gn_fd", None, wm_state, goal,
                 step_func=model_local.step, device="cpu", rollout=5,
                 maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
             )
-            J_local = planners.EXTRA["J_best"]
+            J_local = core.EXTRA["J_best"]
 
         # 2. Hybrid cem_gn explores bimodal detours and refines around the obstacle to near-zero cost!
         torch.manual_seed(42)
@@ -492,22 +492,22 @@ class TestGNAndBoxPlanners(unittest.TestCase):
             PLAN_GN_ITERS="5",
             PLAN_MAX_ROLLOUTS="350",
         ):
-            planners.ROLLOUTS = 0
-            planners.EXTRA.clear()
-            _, means_hybrid, _ = planners.PLANNERS["cem_gn"](
-                None, wm_state, goal,
+            core.ROLLOUTS = 0
+            core.EXTRA.clear()
+            _, means_hybrid, _ = planners.solve(
+                "cem_gn", None, wm_state, goal,
                 step_func=model_hybrid.step, device="cpu", rollout=5,
                 maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
             )
-            J_hybrid = planners.EXTRA["J_best"]
-            J_prop = planners.EXTRA["J_proposal"]
+            J_hybrid = core.EXTRA["J_best"]
+            J_prop = core.EXTRA["J_proposal"]
 
         u_hybrid = means_hybrid[-1][:5, :3]
         self.assertLessEqual(float(u_hybrid.norm(dim=-1).max().item()), 0.30 + 1e-6)
         self.assertGreater(J_local, 0.08, f"Expected local gn_fd to be trapped at wall, got J_local={J_local:.4f}")
         self.assertLess(J_hybrid, 0.015, f"Expected cem_gn to reach near-zero cost, got J_hybrid={J_hybrid:.4f}")
         self.assertLess(J_hybrid, J_prop, "GN refinement should strictly improve upon the coarse proposal")
-        self.assertEqual(planners.ROLLOUTS, model_hybrid.rollout_count)
+        self.assertEqual(core.ROLLOUTS, model_hybrid.rollout_count)
 
     # ── (d) adam / lbfgs box reparameterization & embodiment_id == 2 fix ───────────────────────────────
 
@@ -516,14 +516,14 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         box = 0.05
         # Round-trip on interior points
         X_int = torch.tensor([[-0.049, 0.0, 0.049], [0.025, -0.033, 0.012]], dtype=torch.float32)
-        X_rt = planners._to_box(planners._from_box(X_int, box), box)
+        X_rt = shooting._to_box(shooting._from_box(X_int, box), box)
         self.assertLess(float((X_rt - X_int).abs().max().item()), 1e-6)
 
         # Clamping & live gradient on out-of-box points
         X_ext = torch.tensor([[0.30, -0.30, 0.05]], dtype=torch.float32)
-        U_ext = planners._from_box(X_ext, box).requires_grad_(True)
+        U_ext = shooting._from_box(X_ext, box).requires_grad_(True)
         self.assertTrue(bool(torch.isfinite(U_ext).all().item()))
-        Y_ext = planners._to_box(U_ext, box)
+        Y_ext = shooting._to_box(U_ext, box)
         self.assertLess(float(Y_ext.abs().max().item()), box)
         Y_ext.sum().backward()
         self.assertTrue(bool((U_ext.grad > 0.0).all().item()))
@@ -538,33 +538,33 @@ class TestGNAndBoxPlanners(unittest.TestCase):
                 wm_state = MockWMState(pos=torch.zeros(1, 3), embodiment_id=None)  # rely on EMBODIMENT=2
 
                 with env_override(EMBODIMENT="2", PLAN_K="4", PLAN_ITERS="15", PLAN_GRAD_CHUNK="4"):
-                    planners.ROLLOUTS = 0
-                    planners.BACKWARDS = 0
-                    planners.EXTRA.clear()
-                    _, means, _ = planners.PLANNERS[method](
-                        None, wm_state, goal,
+                    core.ROLLOUTS = 0
+                    core.BACKWARDS = 0
+                    core.EXTRA.clear()
+                    _, means, _ = planners.solve(
+                        method, None, wm_state, goal,
                         step_func=model.step, device="cpu", rollout=1,
                         maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
                     )
 
                 all_u = torch.cat(model.recorded_actions, dim=0)
                 self.assertLessEqual(float(all_u.abs().max().item()), 0.05 + 1e-6)
-                self.assertAlmostEqual(planners.EXTRA["init_std"], 0.035, places=6)
-                self.assertEqual(planners.EXTRA["domain"], "box(0.05)")
-                self.assertLess(planners.EXTRA["J_best"], 0.25 * planners.EXTRA["J_warm"])
-                self.assertEqual(planners.ROLLOUTS, model.rollout_count)
-                self.assertGreater(planners.BACKWARDS, 0)
+                self.assertAlmostEqual(core.EXTRA["init_std"], 0.035, places=6)
+                self.assertEqual(core.EXTRA["domain"], "box(0.05)")
+                self.assertLess(core.EXTRA["J_best"], 0.25 * core.EXTRA["J_warm"])
+                self.assertEqual(core.ROLLOUTS, model.rollout_count)
+                self.assertGreater(core.BACKWARDS, 0)
 
-        # Escape hatch PLAN_IGNORE_BOX=1 restores ball(0.3) and robot_init_std=0.3
+        # PLAN_BOX=0 gives the ball of radius maxnorm (0.3) on embodiment 2 too
         wm_emb2 = MockWMState(pos=torch.zeros(1, 3), embodiment_id=2)
-        with env_override(EMBODIMENT="2", PLAN_IGNORE_BOX="1"):
-            dom_ign = planners.resolve_domain(None, wm_emb2, {"maxnorm": 0.30})
+        with env_override(EMBODIMENT="2", PLAN_BOX="0"):
+            dom_ign = core.action_domain(0.30, 1, core.detect_embodiment_id(None, wm_emb2))
             self.assertEqual(dom_ign.kind, "ball")
             self.assertAlmostEqual(dom_ign.radius, 0.30, places=6)
 
         # Explicit PLAN_BOX override and PLAN_FACE_EXTEND output-only extension
         with env_override(EMBODIMENT="3", PLAN_BOX="0.06"):
-            dom_ovr = planners.resolve_domain(None, MockWMState(pos=torch.zeros(1, 3), embodiment_id=3), {"maxnorm": 0.30})
+            dom_ovr = core.action_domain(0.30, 1, core.detect_embodiment_id(None, MockWMState(pos=torch.zeros(1, 3), embodiment_id=3)))
             self.assertEqual(dom_ovr.kind, "box")
             self.assertAlmostEqual(dom_ovr.radius, 0.06, places=6)
 
@@ -575,10 +575,10 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         )
         goal_fe = model_fe.features_from_u(u_unc.unsqueeze(0))
         with env_override(EMBODIMENT="2", PLAN_GN_ITERS="6", PLAN_FACE_EXTEND="0.15"):
-            planners.ROLLOUTS = 0
-            planners.EXTRA.clear()
-            _, means_fe, _ = planners.PLANNERS["gn_fd"](
-                None, wm_emb2, goal_fe,
+            core.ROLLOUTS = 0
+            core.EXTRA.clear()
+            _, means_fe, _ = planners.solve(
+                "gn_fd", None, wm_emb2, goal_fe,
                 step_func=model_fe.step, device="cpu", rollout=1,
                 maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
             )
@@ -588,9 +588,9 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         self.assertAlmostEqual(float(u_exec[0].item()), 0.15, places=5)
         self.assertAlmostEqual(float(u_exec[1].item()), -0.02, delta=2e-3)
         self.assertAlmostEqual(float(u_exec[2].item()), -0.15, places=5)
-        self.assertEqual(planners.EXTRA["face_extend"], 0.15)
-        self.assertEqual(planners.EXTRA["face_extended_axes"], 2)
-        self.assertIn("plan_pre_extend", planners.EXTRA)
+        self.assertEqual(core.EXTRA["face_extend"], 0.15)
+        self.assertEqual(core.EXTRA["face_extended_axes"], 2)
+        self.assertIn("plan_pre_extend", core.EXTRA)
 
     # ── (e) Rollout counter accuracy, cem_lbfgs/cem_box, make_planner, and determinism ─────────────────
 
@@ -667,36 +667,36 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         good_prev = torch.zeros(1, 7)
         good_prev[0, :3] = torch.tensor([0.034, -0.019, 0.014])  # near optimum
         with env_override(PLAN_GN_ITERS="0"):
-            planners.ROLLOUTS = 0
-            planners.EXTRA.clear()
-            _, means_good, _ = planners.PLANNERS["gn_fd"](
-                None, wm_state, goal,
+            core.ROLLOUTS = 0
+            core.EXTRA.clear()
+            _, means_good, _ = planners.solve(
+                "gn_fd", None, wm_state, goal,
                 step_func=model.step, device="cpu", rollout=1,
                 prev_actions=good_prev, maxnorm=0.30, view_weights=[0.5, 0.5],
             )
-        self.assertEqual(planners.ROLLOUTS, 2)  # {zero, warm} in 1 batch
+        self.assertEqual(core.ROLLOUTS, 2)  # {zero, warm} in 1 batch
         self.assertTrue(torch.allclose(means_good[-1][0, :3], good_prev[0, :3], atol=1e-6))
 
         bad_prev = torch.zeros(1, 7)
         bad_prev[0, :3] = torch.tensor([-0.25, 0.25, -0.25])  # opposite side AND outside box
         with env_override(PLAN_GN_ITERS="0"):
-            planners.ROLLOUTS = 0
-            planners.EXTRA.clear()
-            _, means_bad, _ = planners.PLANNERS["gn_fd"](
-                None, wm_state, goal,
+            core.ROLLOUTS = 0
+            core.EXTRA.clear()
+            _, means_bad, _ = planners.solve(
+                "gn_fd", None, wm_state, goal,
                 step_func=model.step, device="cpu", rollout=1,
                 prev_actions=bad_prev, maxnorm=0.30, view_weights=[0.5, 0.5],
             )
-        self.assertEqual(planners.ROLLOUTS, 2)
+        self.assertEqual(core.ROLLOUTS, 2)
         # Picked zero over bad warm start, and clamped warm start stayed inside [-0.05, 0.05]^3
         self.assertTrue(torch.allclose(means_bad[-1][0, :3], torch.zeros(3), atol=1e-6))
         self.assertLessEqual(float(torch.cat(model.recorded_actions, dim=0).abs().max().item()), 0.05 + 1e-6)
 
         # 2. Sphere-equator finite-difference stencils stay strictly inside L2 ball with non-vanishing widths
-        ball = gn_planners.ActionDomain(kind="ball", radius=0.30, maxnorm=0.30)
+        ball = ray_gn.ActionDomain(kind="ball", radius=0.30, maxnorm=0.30)
         u_equator = torch.tensor([[0.30, 0.0, 0.0], [0.0, -0.30, 0.0]], dtype=torch.float32)
         for fd_mode in ("central", "forward"):
-            pts, denoms = gn_planners.build_fd_stencil(u_equator, ball, fd_step=0.02, fd_mode=fd_mode)
+            pts, denoms = ray_gn.build_fd_stencil(u_equator, ball, fd_step=0.02, fd_mode=fd_mode)
             self.assertLessEqual(float(pts.norm(dim=-1).max().item()), 0.30 + 1e-6)
             self.assertGreater(float(denoms.abs().min().item()), 0.01)
             if fd_mode == "central":
@@ -715,7 +715,7 @@ class TestGNAndBoxPlanners(unittest.TestCase):
             "import sys; "
             f"sys.path.insert(0, {planners_dir!r}); "
             "import planners; "
-            "expected = {'cem', 'adam', 'lbfgs', 'gn_fd', 'cem_gn', 'cem_lbfgs', 'cem_box'}; "
+            "expected = {'mppi', 'cmaes', 'gn', 'gd', 'adam', 'lbfgs', 'gn_fd', 'cem_gn', 'cem_lbfgs', 'cem_box', 'h_gn'}; "
             "assert expected.issubset(planners.PLANNERS.keys()), planners.PLANNERS.keys(); "
             "print('OK', sorted(planners.PLANNERS.keys()))"
         )
@@ -754,12 +754,12 @@ class TestGNAndBoxPlanners(unittest.TestCase):
                 return torch.cat([sig, orth], dim=-1).unsqueeze(1)
 
         prob = _CurvedManifoldProblem(torch.tensor([-0.15, 0.14, -0.08]))
-        dom = gn_planners.ActionDomain(kind="ball", radius=0.30)
-        res_a1 = gn_planners.gn_fd_optimize(
-            prob, 1, dom, gn_planners.GNConfig(loss="l1", fd_step=0.02, max_iters=4, step_alphas=(1.0,))
+        dom = ray_gn.ActionDomain(kind="ball", radius=0.30)
+        res_a1 = ray_gn.gn_fd_optimize(
+            prob, 1, dom, ray_gn.GNConfig(loss="l1", fd_step=0.02, max_iters=4, step_alphas=(1.0,))
         )
-        res_ex = gn_planners.gn_fd_optimize(
-            prob, 1, dom, gn_planners.GNConfig(loss="l1", fd_step=0.02, max_iters=4, step_alphas=(0.25, 1.0, 2.0, 4.0, 8.0, 16.0))
+        res_ex = ray_gn.gn_fd_optimize(
+            prob, 1, dom, ray_gn.GNConfig(loss="l1", fd_step=0.02, max_iters=4, step_alphas=(0.25, 1.0, 2.0, 4.0, 8.0, 16.0))
         )
         self.assertLess(res_ex.best_J, res_a1.best_J)
         self.assertTrue(any(a > 1.0 for a in res_ex.alpha_hist))
@@ -776,22 +776,22 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         F = torch.randn(3, V, D)
         w = torch.tensor([0.5, 0.5])
 
-        obj_norm = gn_planners.ShapedObjective(goal, w, embed_dim=C, z0_raw=z0, cost_mode="norm")
+        obj_norm = ray_gn.ShapedObjective(goal, w, embed_dim=C, z0_raw=z0, cost_mode="norm")
         c1 = obj_norm.latent_cost(obj_norm.phi(F))
         c2 = obj_norm.latent_cost(obj_norm.phi(0.35 * F))  # severe 65% norm contraction
         self.assertLess(float((c1 - c2).abs().max().item()), 1e-5)
 
         # 2. change_norm puts strictly higher weight on changed patch 0 than static patches 1..3
-        obj_ch = gn_planners.ShapedObjective(goal, w, embed_dim=C, z0_raw=z0, cost_mode="change_norm")
+        obj_ch = ray_gn.ShapedObjective(goal, w, embed_dim=C, z0_raw=z0, cost_mode="change_norm")
         self.assertIsNotNone(obj_ch.patch_sqrt_alpha)
         a = obj_ch.patch_sqrt_alpha[0, 0, :, 0]
         self.assertGreater(float(a[0].item()), 2.0 * float(a[1].item()))
 
         # 3. Analytical R_mat matches action_penalty_cpu to machine precision
         R = 5
-        R_mat = gn_planners.build_action_reg_matrix(R, reg_u=0.08, reg_smooth=0.25)
+        R_mat = ray_gn.build_action_reg_matrix(R, reg_u=0.08, reg_smooth=0.25)
         X = torch.randn(4, R, 3)
-        obj_reg = gn_planners.ShapedObjective(goal, w, embed_dim=C, cost_mode="native", reg_u=0.08, reg_smooth=0.25)
+        obj_reg = ray_gn.ShapedObjective(goal, w, embed_dim=C, cost_mode="native", reg_u=0.08, reg_smooth=0.25)
         pen_vec = obj_reg.action_penalty_cpu(X)
         for i in range(4):
             u = X[i].numpy().astype(np.float64).reshape(-1)
@@ -799,7 +799,7 @@ class TestGNAndBoxPlanners(unittest.TestCase):
             self.assertAlmostEqual(float(pen_vec[i].item()), quad, places=5)
 
         # 4. Temporal Straightening curvature penalty: straight = 0, zig-zag > 0.5
-        obj_curv = gn_planners.ShapedObjective(goal, w, embed_dim=C, z0_raw=z0, cost_mode="native", reg_curv=1.0)
+        obj_curv = ray_gn.ShapedObjective(goal, w, embed_dim=C, z0_raw=z0, cost_mode="native", reg_curv=1.0)
         v_dir = torch.randn(1, V, D)
         straight_steps = torch.cat([z0 + (h + 1) * v_dir for h in range(3)], dim=-1)
         zigzag_steps = torch.cat([z0 + v_dir, z0, z0 + v_dir], dim=-1)
@@ -821,15 +821,15 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         # Far observation -> coarse regime
         far_feats = goal_6d + 1.0
         st_far = _StateWithFeats(torch.zeros(1, 3), far_feats, embodiment_id=3)
-        with env_override(PLAN_H_TAU="0.20", PLAN_BALL_R="0.14", PLAN_PROPOSAL_N="8", PLAN_TOP_M="1", PLAN_GN_ITERS="1", PLAN_MAX_ROLLOUTS="60"):
-            planners.ROLLOUTS = 0
-            planners.EXTRA.clear()
-            _, means_c, _ = planners.PLANNERS["h_gn"](
-                None, st_far, goal_6d,
+        with env_override(PLAN_H_TAU="0.20", PLAN_COARSE_R="0.14", PLAN_PROPOSAL_N="8", PLAN_TOP_M="1", PLAN_GN_ITERS="1", PLAN_MAX_ROLLOUTS="60"):
+            core.ROLLOUTS = 0
+            core.EXTRA.clear()
+            _, means_c, _ = planners.solve(
+                "h_gn", None, st_far, goal_6d,
                 step_func=model.step, device="cpu", rollout=5,
                 maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
             )
-            self.assertEqual(planners.EXTRA["h_regime"], "coarse")
+            self.assertEqual(core.EXTRA["h_regime"], "coarse")
             self.assertEqual(tuple(means_c[-1].shape), (5, 7))
             self.assertLessEqual(float(means_c[-1][:, :3].norm(dim=-1).max().item()), 0.14 + 1e-5)
 
@@ -837,14 +837,14 @@ class TestGNAndBoxPlanners(unittest.TestCase):
         near_feats = goal_6d + 0.05
         st_near = _StateWithFeats(torch.zeros(1, 3), near_feats, embodiment_id=3)
         with env_override(PLAN_H_TAU="0.20", PLAN_FINE_ITERS="3"):
-            planners.ROLLOUTS = 0
-            planners.EXTRA.clear()
-            _, means_f, _ = planners.PLANNERS["h_gn"](
-                None, st_near, goal_6d,
+            core.ROLLOUTS = 0
+            core.EXTRA.clear()
+            _, means_f, _ = planners.solve(
+                "h_gn", None, st_near, goal_6d,
                 step_func=model.step, device="cpu", rollout=5,
                 maxnorm=0.30, robot_init_std=0.30, view_weights=[0.5, 0.5],
             )
-            self.assertEqual(planners.EXTRA["h_regime"], "fine")
+            self.assertEqual(core.EXTRA["h_regime"], "fine")
             self.assertEqual(tuple(means_f[-1].shape), (5, 7))
 
 

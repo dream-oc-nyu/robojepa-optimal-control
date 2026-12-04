@@ -70,7 +70,7 @@ else
     TASK_FLAGS="--reach_task --reach_max_distance 0.30 --reach_clear_radius 1.0"
   fi
 fi
-# the planners' action box (planners.py, gn_planners.py) depends on the embodiment: the clipped one (2: reach,
+# the planners' action domain (planners/core.py, action_domain) depends on the embodiment: the clipped one (2: reach,
 # objreach) sees 0.05 m x action_repeat per axis; the state-delta one (3: obstacle, push) passes translation in
 # metres, unclipped, so the only bound is the client's maxnorm ball (0.3 below)
 export EMBODIMENT
