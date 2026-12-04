@@ -93,6 +93,7 @@ Time per setup on one GPU: about 30 min with 1024 samples, a few minutes with 32
 | `PLANNER` | |
 |---|---|
 | `cem` | the official CEM, the baseline |
+| `gn` | Gauss-Newton: each iteration measures how the distance to the goal changes with each action coordinate (central differences, 2 rollouts per coordinate), then tries five step sizes in one batch and keeps the best step if it lowers the cost; `GN_ITERS` iterations at most (default 5), `GN_EPS` the difference step in metres (0.01), `GN_LOSS` `l2` the squared distance or `irls` reweighted so that it lowers J itself (l2), `GN_STEP` `clip` the step cut back to the box or `qp` the best step inside the box (clip), `GN_STARTS` extra random starts besides the current plan (0) |
 | `mppi` | MPPI: random changes around the current plan, each weighted by exp(-J / temperature); `MPPI_SAMPLES` changes per iteration (default 64), `MPPI_ITERS` iterations (15), `MPPI_SIGMA` their starting size in metres (0.1), multiplied by `MPPI_DECAY` after each iteration (0.7), `MPPI_TEMP` the temperature as a fraction of the spread of the samples' J (0.1) |
 
 A new planner is a function with the same inputs and outputs as the official `cem()`, added to `PLANNERS` in

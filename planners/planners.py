@@ -3,6 +3,7 @@
 
 Planners (PLANNER=<name>, see PLANNERS):
     cem      the official CEM, the baseline
+    gn       Gauss-Newton on the l2 residual (gn_solve)
     mppi     MPPI: samples around the current plan, weighted by exp(-J / temperature)
 
 To add one, write a function with cem()'s signature, planner(world_model, wm_state, goal_features, **kw), that
@@ -22,6 +23,10 @@ per step (projected), intersected with cem()'s maxnorm ball. Embodiments that pa
 
 Environment variables:
     PLANNER           the entry of PLANNERS to use (default cem; read by run_client.py)
+    GN_ITERS, GN_EPS, GN_LOSS (l2 | irls), GN_STARTS
+                      Gauss-Newton (_gauss_newton, gn_solve)
+    GN_STEP           clip (default): the unconstrained step, then projected; qp: the step minimized over the box
+                      (box_qp)
     MPPI_SAMPLES, MPPI_ITERS, MPPI_SIGMA, MPPI_DECAY, MPPI_TEMP
                       MPPI (_mppi)
     PLAN_BOX          the per-coordinate box (default 0.05 * action_repeat; run_task.sh sets 0.3 for obstacle, push)
@@ -36,6 +41,7 @@ PLAN_SEED_OFFSET) (make_planner), so the random samples depend on the call alone
 before.
 """
 
+import itertools
 import json
 import os
 import random
@@ -89,19 +95,23 @@ def rollout_features(wm_state, actions, step_func, device, use_cache, repeat=1, 
 
 
 class Scorer:
-    """J (l1) for one planning problem, as cem() scores its samples."""
+    """J (l1) for one planning problem, as cem() scores its samples, and the scaled residual of the l2 cost."""
 
     def __init__(self, goal_features, view_weights, device):
         self.goal = goal_features.flatten(3, 5)[:, 0].float().to(device)  # [1, V, D]
-        V = self.goal.shape[1]
+        V, D = self.goal.shape[1:]
         w = torch.full((V,), 1.0 / V) if view_weights is None else torch.tensor(view_weights, dtype=torch.float32)
         self.w = w.to(device)
+        self.s = (self.w / D).sqrt()[None, :, None]  # residual scale, so that ||r||^2 = sum_v w_v mean (f - g)^2
 
     def J(self, F):  # [N]
         return ((F - self.goal).abs().mean(-1) * self.w).sum(-1)
 
     def per_view_sims(self, F):  # [N, V], what cem() returns as rewards (higher is better)
         return -(F - self.goal).abs().mean(-1)
+
+    def residual(self, F):  # [N, V*D]; ||r||^2 = the l2 cost
+        return ((F - self.goal) * self.s).flatten(1)
 
 
 # ── action vector <-> planner actions ──────────────────────────────────────────────────────────────────
@@ -125,6 +135,17 @@ def initial_x(prev_actions, R, box, device):
         k = min(len(prev_actions), R)
         x[:k] = prev_actions[:k, :3].to(device)
     return x.clamp(-box, box)
+
+
+def finite_difference_features(problem, x, eps):
+    """features at c + eps e_j and c - eps e_j for every coordinate j: two [n, V, D] tensors. The centre c is x
+    pulled inside the box by eps, so that no difference straddles the clipping kink at the box edge."""
+    n = x.numel()
+    c = x.clamp(-problem.box + eps, problem.box - eps).flatten()
+    E = torch.eye(n, device=x.device) * eps
+    X = torch.cat([c + E, c - E]).view(2 * n, *x.shape)
+    F = problem.features(X)
+    return F[:n], F[n:]
 
 
 class Problem:
@@ -153,6 +174,77 @@ def _result(problem, x, F=None):
     return [sims], [plan], [torch.zeros_like(plan)]
 
 
+# ── Gauss-Newton ───────────────────────────────────────────────────────────────────────────────────────
+
+
+def box_qp(H, g, lo, hi):
+    """min 1/2 d'Hd + g'd subject to lo <= d <= hi, H positive definite. For a few coordinates every active set is
+    tried (each coordinate free, at lo or at hi; 27 for one Reach step) and the best feasible solution kept: the
+    KKT point is one of them. Projecting the unconstrained step instead can turn it away from descent."""
+    dev = g.device
+    H, g, lo, hi = H.double().cpu(), g.double().cpu(), lo.double().cpu(), hi.double().cpu()
+    n = len(g)
+    if n > 6:
+        return torch.linalg.solve(H, -g).clamp(lo, hi).float().to(dev)
+    best, best_q = torch.zeros(n, dtype=torch.float64), 0.0  # d = 0 is feasible: x is inside the box
+    for pattern in itertools.product((0, 1, 2), repeat=n):
+        p = torch.tensor(pattern)
+        free = p == 0
+        d = torch.where(p == 1, lo, hi)
+        if free.any():
+            d[free] = torch.linalg.solve(H[free][:, free], -(g[free] + H[free][:, ~free] @ d[~free]))
+        if (d < lo - 1e-12).any() or (d > hi + 1e-12).any():
+            continue
+        q = (0.5 * d @ H @ d + g @ d).item()
+        if q < best_q:
+            best, best_q = d, q
+    return best.float().to(dev)
+
+
+def gn_solve(problem, x, iters, eps, loss="l2"):
+    """Gauss-Newton from x. Each iteration: a central-difference Jacobian (2n rollouts), then five step sizes (the
+    damping values `lams`) tried in one batch (5 rollouts); keep the best if it lowers the cost, else stop.
+
+    loss="l2" minimizes ||r||^2 (Gauss-Newton proper); loss="irls" reweights by 1/|r| each iteration, i.e.
+    Gauss-Newton on the l1 objective J itself (iteratively reweighted least squares)."""
+    score = problem.score
+    F = problem.features(x[None])
+    r = score.residual(F)[0]
+    best_J = score.J(F)[0].item()
+    TRACE.append((ROLLOUTS, best_J))
+    lams = torch.tensor([1e-6, 1e-3, 1e-2, 1e-1, 1.0], device=x.device)  # > 0: a coordinate can be flat
+    for _ in range(iters):
+        Fp, Fm = finite_difference_features(problem, x, eps)
+        Jac = (score.residual(Fp) - score.residual(Fm)) / (2 * eps)  # [n, m], row j = dr/dx_j
+        with torch.autocast("cuda", enabled=False):  # sums over 10^6 residuals: never in fp16
+            Jac, r32 = Jac.float(), r.float()
+            if loss == "irls":
+                c = score.s.expand_as(F).flatten() / r32.abs().clamp_min(1e-6)  # J = sum s_i |r_i| ~ sum c_i r_i^2 / 2
+                A, g = (Jac * c) @ Jac.T, Jac @ (c * r32)
+            else:
+                A, g = Jac @ Jac.T, Jac @ r32
+            mu = A.diagonal().mean().clamp_min(1e-12)
+            n = A.shape[0]
+            I = torch.eye(n, device=x.device)
+            if _env("GN_STEP", "clip") == "qp":  # the damped model minimized over the box itself
+                lo, hi = -problem.box - x.flatten(), problem.box - x.flatten()
+                steps = torch.stack([box_qp(A + lam * mu * I, g, lo, hi) for lam in lams])
+            else:  # the unconstrained step, projected onto the box below
+                steps = torch.stack([torch.linalg.solve(A + lam * mu * I, -g) for lam in lams])
+        cand = project(x[None] + steps.view(-1, *x.shape), problem.box, problem.maxnorm)
+        Fc = problem.features(cand)
+        cost = score.J(Fc) if loss == "irls" else (score.residual(Fc) ** 2).sum(-1)
+        now = score.J(F)[0] if loss == "irls" else (r**2).sum()
+        k = int(cost.argmin())
+        if cost[k] >= now:
+            break
+        x, F = cand[k], Fc[k : k + 1]
+        r = score.residual(F)[0]
+        best_J = score.J(F)[0].item()
+        TRACE.append((ROLLOUTS, best_J))
+    return x, F
+
+
 def _problem(world_model, wm_state, goal_features, kw):
     if not kw.get("translation_only", True) or kw.get("use_gripper", False):
         raise NotImplementedError("the planners here search translation only (the client's --translation_only)")
@@ -167,6 +259,29 @@ def _horizon(kw):
 
 def _fp32():
     return torch.autocast("cuda", enabled=not _env("PLAN_FP32", 1))
+
+
+def gauss_newton(world_model, wm_state, goal_features, **kw):
+    with _fp32():
+        return _gauss_newton(world_model, wm_state, goal_features, **kw)
+
+
+def _gauss_newton(world_model, wm_state, goal_features, **kw):
+    problem = _problem(world_model, wm_state, goal_features, kw)
+    R = _horizon(kw)
+    x0 = initial_x(kw.get("prev_actions"), R, problem.box, problem.device)
+    starts = [x0]
+    n_extra = _env("GN_STARTS", 0)  # extra starts: random directions at half the step bound
+    if n_extra:
+        d = torch.randn(n_extra, R, 3, device=x0.device)
+        starts += list(project(d / d.norm(dim=-1, keepdim=True) * problem.maxnorm / 2, problem.box, problem.maxnorm))
+    best = None
+    for x in starts:
+        x, F = gn_solve(problem, x, _env("GN_ITERS", 5), _env("GN_EPS", 0.01), _env("GN_LOSS", "l2"))
+        J = problem.score.J(F)[0].item()
+        if best is None or J < best[0]:
+            best = (J, x, F)
+    return _result(problem, best[1], best[2])
 
 
 # ── MPPI: every sample weighted by exp(-J / temperature) ───────────────────────────────────────────
@@ -198,7 +313,7 @@ def _mppi(world_model, wm_state, goal_features, **kw):
     return _result(problem, x)
 
 
-PLANNERS = {"cem": _cem, "mppi": mppi}
+PLANNERS = {"cem": _cem, "gn": gauss_newton, "mppi": mppi}
 
 
 # ── the wrapper run_client.py installs as mpc_utils.cem ───────────────────────────────────────────────
