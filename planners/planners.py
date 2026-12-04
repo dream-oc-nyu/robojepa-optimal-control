@@ -312,7 +312,7 @@ def _gauss_newton(world_model, wm_state, goal_features, **kw):
         starts += list(project(d / d.norm(dim=-1, keepdim=True) * problem.maxnorm / 2, problem.box, problem.maxnorm))
     best = None
     for x in starts:
-        x, F = gn_solve(problem, x, _env("GN_ITERS", 5), _env("GN_EPS", 0.01), _env("GN_LOSS", "l2"))
+        x, F = gn_solve(problem, x, _env("GN_ITERS", 10), _env("GN_EPS", 0.01), _env("GN_LOSS", "l2"))
         J = problem.score.J(F)[0].item()
         if best is None or J < best[0]:
             best = (J, x, F)
@@ -336,8 +336,8 @@ def _mppi(world_model, wm_state, goal_features, **kw):
     problem = _problem(world_model, wm_state, goal_features, kw)
     score = problem.score
     x = initial_x(kw.get("prev_actions"), _horizon(kw), problem.box, problem.device)
-    M, K = _env("MPPI_SAMPLES", 64), _env("MPPI_ITERS", 15)
-    sigma, decay, temp = _env("MPPI_SIGMA", 0.1), _env("MPPI_DECAY", 0.7), _env("MPPI_TEMP", 0.1)
+    M, K = _env("MPPI_SAMPLES", 32), _env("MPPI_ITERS", 10)
+    sigma, decay, temp = _env("MPPI_SIGMA", 0.2), _env("MPPI_DECAY", 0.7), _env("MPPI_TEMP", 0.1)
     for _ in range(K):
         E = torch.randn(M, *x.shape, device=x.device) * sigma
         Js = score.J(problem.features(x[None] + E))
@@ -412,7 +412,7 @@ def _cmaes(world_model, wm_state, goal_features, **kw):
     score = problem.score
     x0 = initial_x(kw.get("prev_actions"), _horizon(kw), problem.box, problem.device)
     shape, n, dev = x0.shape, x0.numel(), x0.device
-    lam, K, sigma = _env("CMA_SAMPLES", 32), _env("CMA_ITERS", 15), _env("CMA_SIGMA", 0.1)
+    lam, K, sigma = _env("CMA_SAMPLES", 32), _env("CMA_ITERS", 10), _env("CMA_SIGMA", 0.1)
     mu = lam // 2
     w = torch.log(torch.tensor(mu + 0.5, dtype=torch.float64)) - torch.log(torch.arange(1, mu + 1, dtype=torch.float64))
     w = (w / w.sum()).to(dev)
