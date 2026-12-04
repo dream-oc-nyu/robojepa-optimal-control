@@ -70,6 +70,10 @@ else
     TASK_FLAGS="--reach_task --reach_max_distance 0.30 --reach_clear_radius 1.0"
   fi
 fi
+# the state-delta embodiment (3: obstacle, push) passes translation to the model in metres, unclipped: the only bound
+# is the client's maxnorm ball (0.3 below), so the planners search that box; the clipped embodiment (2: reach,
+# objreach) keeps planners.py's default, 0.05 m x action_repeat
+[ "$EMBODIMENT" = 3 ] && export PLAN_BOX=${PLAN_BOX:-0.3}
 CEM_ITERS=${CEM_ITERS:-15}; STEP_CEM=${STEP_CEM:-10}; SAMPLES=${SAMPLES:-16}; NUM_BATCHES=${NUM_BATCHES:-64}
 CUTOFF=${CUTOFF:-20}  # CEM's elite count
 export PLANNER=${PLANNER:-cem}

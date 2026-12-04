@@ -6,10 +6,22 @@ signature, planner(world_model, wm_state, goal_features, **kw), that returns (re
 and add it to PLANNERS. `_problem` gives what a planner needs: `problem.features(X)` rolls plans X [N, R, 3] (the
 translation of each of R steps) through the predictor, and `problem.score.J(F)` is the cost cem() minimizes: the
 view-weighted mean l1 distance between the last predicted features and the goal features (lower is better).
+What every planner shares: `initial_x` (the start, from the client's previous plan), `project` (back inside the box
+below), `_result` (the plan -> cem()'s return value), `TRACE` (append (rollouts so far, J) after each iteration; it
+goes into the log), `_fp32` (run the planner under `with _fp32():`, see PLAN_FP32).
+
+The world model only sees translation inside a box: with the franka_omron embodiment the preprocessor divides each
+world-model step's action by 0.05 m and clips to [-1, 1] (embodiment_preprocessing.py). So J is flat in any
+coordinate beyond +-0.05 * action_repeat, and its derivative there is zero. The planners therefore search that box
+per step (projected), intersected with cem()'s maxnorm ball. Embodiments that pass metres through unclipped
+(franka_omron_state_delta, used for ObstacleReach and ObjectPush) set the box with PLAN_BOX instead.
 
 Environment variables:
     PLANNER           the entry of PLANNERS to use (default cem; read by run_client.py)
+    PLAN_BOX          the per-coordinate box (default 0.05 * action_repeat; run_task.sh sets 0.3 for obstacle, push)
     PLAN_CHUNK        batch size of the rollouts made here (default 32)
+    PLAN_FP32         1 (default): the planners run in fp32, the fp16 KV cache cast up; 0: under the caller's fp16
+                      autocast, as cem()
     PLAN_LOG          one JSON line per planning call (set by run_task.sh)
     PLAN_SEED_OFFSET  k (default 0): a different random draw on the same setup
 
@@ -26,11 +38,13 @@ import time
 import numpy as np
 import torch
 
+from app.robo_jepa.embodiment_preprocessing import _ROBOCASA_OSC_POS_MAX as BOX  # 0.05, see the docstring
 from app.robo_jepa.mpc import mpc_utils
 
 _cem = mpc_utils.cem  # the original, taken before run_client.py swaps the module attribute
 
 ROLLOUTS = 0  # predictor rollouts spent by the planners in the current call
+TRACE = []  # (rollouts so far, J) after each iteration of the current call
 
 
 def _env(name, default):
@@ -84,17 +98,39 @@ class Scorer:
         return -(F - self.goal).abs().mean(-1)
 
 
+# ── action vector <-> planner actions ──────────────────────────────────────────────────────────────────
+
+
 def to_actions(X):
     """translation [N, R, 3] -> planner actions [N, R, 7] (rotation and gripper zero, as in translation_only)."""
     return torch.cat([X, torch.zeros(*X.shape[:2], 4, device=X.device)], dim=-1)
 
 
+def project(X, box, maxnorm):
+    """onto what the world model can see: the box [-box, box] per coordinate, intersected with cem()'s ball."""
+    X = X.clamp(-box, box)
+    n = X.norm(dim=-1, keepdim=True)
+    return torch.where(n < maxnorm, X, X / n * maxnorm)
+
+
+def initial_x(prev_actions, R, box, device):
+    x = torch.zeros(R, 3, device=device)
+    if prev_actions is not None and len(prev_actions):
+        k = min(len(prev_actions), R)
+        x[:k] = prev_actions[:k, :3].to(device)
+    return x.clamp(-box, box)
+
+
 class Problem:
     """one planning call: start state, goal, and how to roll actions out."""
 
-    def __init__(self, wm_state, goal_features, view_weights, step_func, device, use_cache, repeat):
-        self.wm_state, self.step_func, self.device, self.use_cache, self.repeat = (
-            wm_state, step_func, device, use_cache, repeat)
+    def __init__(self, wm_state, goal_features, view_weights, step_func, device, use_cache, maxnorm, repeat):
+        self.wm_state, self.step_func, self.device, self.use_cache = wm_state, step_func, device, use_cache
+        self.maxnorm, self.repeat = maxnorm, repeat
+        # what the model sees of a planner action, per coordinate. PLAN_BOX overrides it for embodiments that do not
+        # clip (franka_omron_state_delta, ObstacleReach: translation passes to the model in metres, so the only bound
+        # left is cem()'s maxnorm ball, which project() applies too)
+        self.box = _env("PLAN_BOX", BOX * repeat)
         self.score = Scorer(goal_features, view_weights, device)
 
     def features(self, X, count=True, every=False):  # X [N, R, 3]
@@ -102,16 +138,29 @@ class Problem:
                                 self.repeat, count, every)
 
 
+def _result(problem, x, F=None):
+    """the (rewards, means, stds) triple policy_client expects, for the plan x."""
+    if F is None:
+        F = problem.features(x[None], count=False)
+    sims = problem.score.per_view_sims(F)[0].cpu()
+    plan = to_actions(x[None])[0].cpu()
+    return [sims], [plan], [torch.zeros_like(plan)]
+
+
 def _problem(world_model, wm_state, goal_features, kw):
     if not kw.get("translation_only", True) or kw.get("use_gripper", False):
         raise NotImplementedError("the planners here search translation only (the client's --translation_only)")
     step_func = kw.get("step_func") or world_model.step
     return Problem(wm_state, goal_features, kw.get("view_weights"), step_func, kw.get("device", "cuda"),
-                   kw.get("use_cache", True), kw.get("action_repeat", 1))
+                   kw.get("use_cache", True), kw.get("maxnorm", 0.05), kw.get("action_repeat", 1))
 
 
 def _horizon(kw):
     return min(kw.get("rollout", 3), kw.get("total_steps", 100) - kw.get("global_step", 0))
+
+
+def _fp32():
+    return torch.autocast("cuda", enabled=not _env("PLAN_FP32", 1))
 
 
 PLANNERS = {"cem": _cem}
@@ -124,9 +173,9 @@ def make_planner(name):
     """PLANNERS[name], with one JSON line per planning call appended to PLAN_LOG: setup seed, step, the call's random
     seed, wall-clock time, predictor rollouts, the GPU memory allocated when the call starts and its peak during the
     call (PyTorch tensors only, torch.cuda.max_memory_allocated; the difference is what the planner itself needs),
-    J of the executed plan (J_exec), the model's J after each of its steps (J_steps), the executed action, and for
-    CEM the mean J of the elites in its last iteration (J_elite) and after every iteration (trace: (rollouts so far,
-    J)).
+    J of the executed plan (J_exec), the model's J after each of its steps (J_steps), the executed action, J after
+    each iteration (trace: (rollouts so far, J), from TRACE; for CEM the mean J of the elites per iteration), and for
+    CEM that mean in its last iteration (J_elite).
 
     The client runs its task files in sorted(os.listdir()) order (policy_client.py), not in the order the seeds
     were listed: ts10.json before ts3.json. TASK_DIR (run_task.sh) recovers each call's seed from that order."""
@@ -145,7 +194,7 @@ def make_planner(name):
             random.seed(rng_seed)
             np.random.seed(rng_seed)
             torch.manual_seed(rng_seed)  # CUDA generators too
-        ROLLOUTS = 0
+        ROLLOUTS, TRACE[:] = 0, []
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         mem_start = torch.cuda.memory_allocated()
@@ -167,9 +216,10 @@ def make_planner(name):
         rec = dict(planner=name, call=calls[0], seed=seed, rng_seed=rng_seed, global_step=step,
                    seconds=round(seconds, 3), rollouts=rollouts, gpu_mem_start_gb=round(mem_start / 1e9, 3),
                    gpu_mem_peak_gb=round(mem_peak / 1e9, 3), J_exec=J_steps[-1], J_steps=J_steps,
-                   action=x.flatten().tolist())
+                   action=x.flatten().tolist(), trace=list(TRACE))
         if name == "cem":
-            # cem() returns, per iteration, the per-view reward averaged over its elites (higher is better)
+            # cem() returns, per iteration, the per-view reward averaged over its elites (higher is better): the trace
+            # the other planners log, (rollouts so far, J)
             w = problem.score.w.cpu()
             rec["J_elite"] = -(rewards[-1].float() * w).sum().item()
             per_iter = kw["samples"] * kw.get("num_batches", 1) * kw.get("world_size", 1)

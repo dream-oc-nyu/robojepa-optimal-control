@@ -60,11 +60,14 @@ METRIC=final python planners/summarize.py closed $OUT/push      # one row per ru
 | `SCENE` | the kitchen |
 | `PLANNER` | the optimizer (see Planners) |
 | `PLAN_SEED_OFFSET=k` | other random samples on the same setup |
+| `PLAN_BOX=b` | the planners search each coordinate of a step in [-b, b] metres (default 0.05 x `action_repeat`, what the model can see; `run_task.sh` sets 0.3 for `obstacle` and `push`, whose steps reach the model unclipped); not used by `cem` |
+| `PLAN_FP32=0` | the planners roll out in fp16, as `cem` does (default 1: fp32) |
+| `PLAN_CHUNK=n` | the planners roll out n plans at a time (default 32); smaller uses less GPU memory |
 | `DETERMINISTIC=0` | turns off the deterministic GPU kernels |
 | `METRIC=final` | `summarize.py` scores by the final reward instead of the paper's NCR |
 
 - Results: `$OUT/<task>/<run>/`, or `$OUT/<task>_paper/<run>/` with `PAPER=1`
-- Each planning call: one line in `<run>/plan_log.jsonl`: time, rollouts, GPU memory, the model's $J$ after each plan step, and for CEM $J$ per iteration (the fields are listed in `make_planner`)
+- Each planning call: one line in `<run>/plan_log.jsonl`: time, rollouts, GPU memory, the model's $J$ after each plan step, $J$ per iteration (the fields are listed in `make_planner`)
 - The same setup, run again, gives the same episode; `python planners/compare_runs.py $OUT/<task> <run a> <run b>` checks it, bit for bit
 - New setup seeds: `python planners/draw_setups.py <generator seed> <how many>`
 
@@ -92,7 +95,7 @@ Time per setup on one GPU: about 30 min with 1024 samples, a few minutes with 32
 | `cem` | the official CEM, the baseline |
 
 A new planner is a function with the same inputs and outputs as the official `cem()`, added to `PLANNERS` in
-`planners/planners.py` (the top of that file says how).
+`planners/planners.py` (the top of that file says how, and lists the pieces every planner shares).
 
 ## Reference
 
