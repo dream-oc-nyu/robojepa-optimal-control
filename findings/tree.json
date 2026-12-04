@@ -1,0 +1,328 @@
+{
+  "title": "RoboJEPA Latent-Space MPC Planner Study (NYU ROB-GY 6323)",
+  "updated_at": "2026-12-04T14:41:00Z",
+  "nodes": [
+    {
+      "id": "n0_smoke",
+      "parent": null,
+      "stage": "Stage 0",
+      "title": "300M Pipeline Smoke (Reach, ObstacleReach, ObjectPush)",
+      "status": "baseline",
+      "model": "wm-300m",
+      "task": "reach+obstacle+push",
+      "hypothesis": "Verify full PAPER=1 RoboCasa lightwheel environment parity and RTX 8000 throughput across all 3 tasks (CEM-32x2, seed 0).",
+      "change": "Staged all 69 lightwheel object packs and 300M checkpoint in isolated session root.",
+      "metrics": {
+        "reach_ncr": 0.738,
+        "reach_dT_cm": 2.92,
+        "obstacle_final": 0.579,
+        "obstacle_dT_cm": 19.1,
+        "push_final": 0.048,
+        "vram_peak_gb": 18.5
+      },
+      "verdict": "Pipeline verified end-to-end on PAPER=1; RTX 8000 runs ~65ms/rollout (H=1) and ~350ms/traj (H=5).",
+      "decision_reason": "Proceed to Stage 1 cross-scale geometry probe before committing multi-hour H=5 runs.",
+      "reels": [
+        "smoke_viz/reels/seed_0_compare.mp4",
+        "smoke_viz_obstacle/reels/seed_0_compare.mp4",
+        "smoke_viz_push/reels/seed_0_compare.mp4"
+      ],
+      "cards": [
+        "smoke_viz/cards/seed_0_card.png",
+        "smoke_viz_obstacle/cards/seed_0_card.png",
+        "smoke_viz_push/cards/seed_0_card.png"
+      ]
+    },
+    {
+      "id": "n1_probe",
+      "parent": "n0_smoke",
+      "stage": "Stage 1",
+      "title": "Cross-Scale Geometry & Detour Probe (22M vs 100M vs 300M)",
+      "status": "diagnostic",
+      "model": "wm-22m/100m/300m",
+      "task": "obstacle",
+      "hypothesis": "Test whether scaling 22M->300M fixes wrist-camera contraction, local autograd sign, and ObstacleReach detour separability.",
+      "change": "Cached RoboCasa snapshots; ran Probes A (autodiff vs FD), B (real vs foreign goal contraction), and C (5-route detour separability).",
+      "metrics": {
+        "grad_vs_1mm_cos": 1.0,
+        "autograd_phys_cos_300m": -0.99,
+        "fd2cm_phys_cos_300m": 0.62,
+        "view1_contraction_h5": -0.055,
+        "detour_wins_22m": "0/2",
+        "detour_wins_300m": "2/2"
+      },
+      "verdict": "300M doubles goal specificity and unlocks 2/2 detour separability (vs 0/2 on 22M), but View 1 (wrist) retains strong goal-free contraction (-0.055) while View 0 stays physically aligned (+0.64..+0.89); infinitesimal autograd flips negative at u=0 while 2-5cm FD stays positive.",
+      "decision_reason": "Directly motivated finite-difference Gauss-Newton (2-3cm stencil) and View-0 (VIEW_W=1,0) ablations.",
+      "reels": [],
+      "cards": [
+        "probe_stage1/probe_card.png",
+        "probe_stage1/probe_card_300m.png",
+        "probe_stage1/probe_card_100m.png",
+        "probe_stage1/probe_card_22m.png"
+      ]
+    },
+    {
+      "id": "n2_cem_128",
+      "parent": "n1_probe",
+      "stage": "Stage 2A",
+      "title": "300M Reach: CEM-128 & CEM-Heavy (8,704 Rollouts) Baselines",
+      "status": "baseline",
+      "model": "wm-300m",
+      "task": "reach",
+      "hypothesis": "Establish matched-budget (640 rollouts) and heavy-ceiling (8,704 rollouts) CEM baselines over 4 paired seeds (0-3).",
+      "change": "Ran 300m_cem_128_raw, 300m_cem_128_box, and 300m_cem_heavy.",
+      "metrics": {
+        "cem128_ncr": 0.697,
+        "cem128_dT_cm": 3.19,
+        "cem128_time_s": 39.2,
+        "heavy_ncr": 0.854,
+        "heavy_dT_cm": 0.58,
+        "heavy_time_s": 527.0,
+        "boxed_ncr": 0.489
+      },
+      "verdict": "Unboxed CEM-128 reaches 3.19 cm (NCR 0.697) in 39s; CEM-Heavy reaches 0.58 cm (NCR 0.854) in 527s (0/4 strict ~2mm binary success); +-5cm box caps 5-step travel at 25cm (NCR 0.489).",
+      "decision_reason": "Reference Pareto anchor for Reach.",
+      "reels": [
+        "reach_flagship_viz/reels/seed_0_compare.mp4",
+        "reach_flagship_viz/reels/seed_1_compare.mp4"
+      ],
+      "cards": [
+        "reach_flagship_viz/cards/summary_pareto.png",
+        "reach_flagship_viz/cards/seed_0_card.png"
+      ]
+    },
+    {
+      "id": "n2_grad_adam",
+      "parent": "n2_cem_128",
+      "stage": "Stage 2A",
+      "title": "300M Reach: Autograd Adam & L-BFGS (Unboxed)",
+      "status": "promoted",
+      "model": "wm-300m",
+      "task": "reach",
+      "hypothesis": "First-order / quasi-Newton differentiable shooting beats matched-budget CEM in fewer forward rollouts.",
+      "change": "Ran 300m_adam_unboxed (K=4, it=12) and 300m_lbfgs_unboxed (K=4, it=8).",
+      "metrics": {
+        "adam_ncr": 0.827,
+        "adam_dT_cm": 1.23,
+        "adam_time_s": 84.4,
+        "adam_bwd": 240,
+        "lbfgs_ncr": 0.668,
+        "lbfgs_dT_cm": 10.52
+      },
+      "verdict": "Adam-Unboxed beats CEM-128 on 4/4 seeds (1.23 vs 3.19 cm) and reaches 96.8% of CEM-Heavy NCR in 6.3x less time; L-BFGS-Unboxed hits 0.37-1.86cm on 3 seeds but jumps to OOD 30cm boundary on seed 3 (38.9cm).",
+      "decision_reason": "Strong differentiable baseline.",
+      "reels": [
+        "reach_flagship_viz/reels/seed_0_compare.mp4",
+        "reach_flagship_viz/reels/seed_3_compare.mp4"
+      ],
+      "cards": [
+        "reach_flagship_viz/cards/summary_pareto.png",
+        "reach_flagship_viz/cards/seed_3_card.png"
+      ]
+    },
+    {
+      "id": "n2_gn_alpha1_ablation",
+      "parent": "n2_cem_128",
+      "stage": "Stage 2A",
+      "title": "300M Reach: FP16 Fix -> Naive alpha=1 GN Control (Curved-Manifold Diagnosis)",
+      "status": "diagnostic",
+      "model": "wm-300m",
+      "task": "reach",
+      "hypothesis": "After fixing FP16 normal-equation overflow (nonfinite_normal_eq), test pure alpha=1 damped LM Gauss-Newton on unboxed Reach.",
+      "change": "Explicit FP32 normal equations + 1/sqrt(D) prescaling, step_alphas=(1.0,) control.",
+      "metrics": {
+        "ncr": 0.09,
+        "final_reward": 0.146,
+        "d_T_cm": 24.79,
+        "rollouts": 215,
+        "time_s": 22.8,
+        "accepted": "120/120"
+      },
+      "verdict": "100% step acceptance and monotonic J drop, yet stalls at ~1-2cm/step (24.79 cm final) because high-D V-JEPA manifold curvature makes ||d_GN|| = ||r|| cos(theta)/||J|| << d_goal — the exact curved-manifold bottleneck identified in Temporal Straightening (arXiv:2603.12231v3).",
+      "decision_reason": "Motivated zero-extra-Jacobian batched projected ray extrapolation (step_alphas = 0.25, 1, 2, 4, 8, 16).",
+      "reels": [
+        "reach_flagship_viz/reels/seed_0_compare.mp4"
+      ],
+      "cards": [
+        "reach_flagship_viz/cards/seed_0_card.png",
+        "reach_flagship_viz/cards/summary_pareto.png"
+      ]
+    },
+    {
+      "id": "n2_ray_gn_winner",
+      "parent": "n2_gn_alpha1_ablation",
+      "stage": "Stage 2A",
+      "title": "300M & 22M Reach: Ray-Extrapolated Gauss-Newton L1 & L2 (BREAKTHROUGH)",
+      "status": "promoted",
+      "model": "wm-300m/22m",
+      "task": "reach",
+      "hypothesis": "Batched projected ray search along d_GN cures curved-manifold short steps with zero extra Jacobians.",
+      "change": "Added projected step_alphas=(0.25,1,2,4,8,16) in one GPU batch; tested 300M L1, 300M L2, 300M Box+Ext15, and 22M L1.",
+      "metrics": {
+        "300m_l1_ncr": 0.838,
+        "300m_l1_dT_cm": 0.38,
+        "300m_l1_time_s": 22.2,
+        "300m_l2_dT_cm": 0.33,
+        "300m_l2_bin_succ": "2/4",
+        "22m_l1_ncr": 0.822,
+        "22m_l1_dT_cm": 0.55,
+        "22m_l1_time_s": 6.3
+      },
+      "verdict": "PARETO BREAKTHROUGH: On 300M, beats 8,704-rollout CEM-Heavy on final precision on 4/4 seeds (0.33-0.38 vs 0.58 cm) at 24x less planning time (22s vs 527s), 31x fewer rollouts, 0 backward passes, and 2/4 strict ~2mm binary success (vs 0/4 CEM-Heavy). On 22M, beats 22M CEM-Heavy on BOTH NCR (0.822 vs 0.816) and final error (0.55 vs 0.90 cm) in 6.3s (31.7x faster). Naturally avoids OOD 30cm pockets that broke cem_gn_unboxed (14.1 cm) and lbfgs_unboxed (seed 3: 38.9 cm).",
+      "decision_reason": "PROMOTED as flagship H=1 solver and core local refiner for H=5 and 1B/2B/4B scale-up.",
+      "reels": [
+        "reach_flagship_viz/reels/seed_0_compare.mp4",
+        "reach_flagship_viz/reels/seed_1_compare.mp4",
+        "reach_scale_viz/reels/seed_0_compare.mp4"
+      ],
+      "cards": [
+        "reach_flagship_viz/cards/summary_pareto.png",
+        "reach_scale_viz/cards/summary_pareto.png",
+        "reach_flagship_viz/cards/seed_0_card.png",
+        "reach_scale_viz/cards/seed_0_filmstrip.png"
+      ]
+    },
+    {
+      "id": "n3_obs_wave1_native",
+      "parent": "n2_ray_gn_winner",
+      "stage": "Stage 2B",
+      "title": "300M ObstacleReach (H=5): Dual-View vs View-0 — Probe B/C Confirmed Live!",
+      "status": "promoted",
+      "model": "wm-300m",
+      "task": "obstacle",
+      "hypothesis": "Test Stage 1 Probe B/C prediction in closed-loop H=5 control: removing contracted wrist camera View 1 (VIEW_W=1,0) unlocks obstacle detours for CEM and Hybrid CEM->Ray-GN.",
+      "change": "Ran 6 native-objective 300M arms (seeds 0,1): cem_128, cem_128_v0, gn_fd, gn_fd_v0, cem_gn, cem_gn_v0.",
+      "metrics": {
+        "cem_gn_v0_final": 0.585,
+        "cem_gn_v0_dT_cm": 19.37,
+        "cem_128_v0_final": 0.556,
+        "cem_128_v0_s0_min_cm": 3.4,
+        "gn_fd_final": 0.519,
+        "cem_128_final": 0.493
+      },
+      "verdict": "PROBE CONFIRMED CLOSED-LOOP: (1) 300m_cem_gn_v0 (Ours) took #1 overall (0.585 vs 0.493 CEM-128), clearing the obstacle on seed 1 down to 13.3 cm (0.730) where CEM-128 jammed inside the mixing bowl (36.2 cm, 0.264); (2) 300m_cem_128_v0 cleared the StandMixer on seed 0 down to 3.4 cm peak (0.763 final, 0.556 mean); (3) Pure 300m_gn_fd (0.519) edged dual-view CEM-128 (0.493) with 30% fewer rollouts.",
+      "decision_reason": "PROMOTED 300m_cem_gn_v0 and 300m_cem_128_v0 for 1B/2B/4B scale-up.",
+      "reels": [
+        "obstacle_wave1_viz/reels/seed_0_compare.mp4",
+        "obstacle_wave1_viz/reels/seed_1_compare.mp4"
+      ],
+      "cards": [
+        "obstacle_wave1_viz/cards/summary_pareto.png",
+        "obstacle_wave1_viz/cards/seed_0_filmstrip.png",
+        "obstacle_wave1_viz/cards/seed_1_filmstrip.png",
+        "obstacle_wave1_viz/cards/seed_1_card.png"
+      ]
+    },
+    {
+      "id": "n3_obs_wave2_controls",
+      "parent": "n3_obs_wave1_native",
+      "stage": "Stage 2B",
+      "title": "300M ObstacleReach Wave 2: Shaped Cost & H-JEPA Handoff Ablations (Honest Negative/Partial)",
+      "status": "parked",
+      "model": "wm-300m",
+      "task": "obstacle",
+      "hypothesis": "Test whether per-token cosine change-weighting (change_norm), action/curvature regularization, and coarse-to-fine H-JEPA handoff (h_gn) improve H=5 obstacle clearance.",
+      "change": "Ran 300m_h_gn (fixed tau=0.205), 300m_gn_shaped (change_norm + reg_u=0.08/reg_smooth=0.25), and 300m_h_gn_native (relative 0.80 + ball 0.18 + gentle reg).",
+      "metrics": {
+        "h_gn_s0_final": 0.717,
+        "h_gn_s0_time_s": 148.0,
+        "h_gn_mean_final": 0.378,
+        "gn_shaped_s0_final": 0.0,
+        "h_gn_native_final": 0.282
+      },
+      "verdict": "Three clear lessons: (1) 300m_h_gn matched CEM-128 on seed 0 (12.6 cm, 0.717) in 148s (5x faster!), proving coarse-to-fine speed potential, but absolute tau=0.205 misfired on seed 1 step 0 (0.204); (2) change_norm + heavy reg broke RoboJEPA's pretrained L1 calibration and drove the arm off-screen (60.1 cm, 0.000); (3) tightening ball(0.18) + reg_smooth/curv in 300m_h_gn_native cut View-0 detour reward from 0.585 to 0.282 because 300M needs wide unregularized sweeps to clear the mixer.",
+      "decision_reason": "PARKED heavy shaping/tight ball caps on 300M; preserve native L1 View-0 + Ray-GN as our promoted recipe.",
+      "reels": [
+        "obstacle_wave1_viz/reels/seed_0_compare.mp4"
+      ],
+      "cards": [
+        "obstacle_wave1_viz/cards/summary_pareto.png"
+      ]
+    },
+    {
+      "id": "n4_probe_and_reach_1b",
+      "parent": "n3_obs_wave1_native",
+      "stage": "Stage 3A",
+      "title": "1B Cross-Scale Probe & Controlled H=1 Reach (n=4, RTX 8000)",
+      "status": "promoted",
+      "model": "wm-1b",
+      "task": "reach+obstacle",
+      "hypothesis": "Test how scaling 300M->1B affects local gradient alignment, wrist-camera contraction (Probe B), detour margin (Probe C), and controlled H=1 Reach Pareto.",
+      "change": "Ran probe_1b.json (Probes A/B/C) and controlled H=1 Reach (n=4, rho=0.3m): 1b_cem_128_raw, 1b_gn_l1_unboxed, 1b_gn_l2_unboxed.",
+      "metrics": {
+        "probe_a_1b_autograd_cos": 0.49,
+        "probe_b_1b_view1_drift": -0.035,
+        "probe_b_drift_reduction": "-32%",
+        "probe_c_1b_detour_margin": -0.0055,
+        "1b_raygn_l2_dT_cm": 1.32,
+        "1b_raygn_l1_dT_cm": 2.26,
+        "1b_cem128_dT_cm": 4.49
+      },
+      "verdict": "Scaling 300M->1B flips Probe A autograd positive (+0.49 vs -0.99) and cuts H=5 wrist drift 32% (-0.052 -> -0.035), yet Probe C detour margin flips negative (-0.0055, 0/2) on the short-horizon 1B checkpoint. On controlled H=1 Reach (rho=0.3m), 1B Ray-GN beats 1B CEM-128 (1.32-2.26 cm vs 4.49 cm) in 49-52s vs 76s, though 1B trails 300M at rho=0.3m.",
+      "decision_reason": "Proceeded to full 20-setup Table-1 benchmark across rho=0.1m vs rho=0.3m on both 300M and 1B.",
+      "reels": [],
+      "cards": [
+        "prelim_report_2/figures/fig3_ieee_latency.png"
+      ]
+    },
+    {
+      "id": "n4_table1_20setup_complete",
+      "parent": "n4_probe_and_reach_1b",
+      "stage": "Stage 3B",
+      "title": "Complete Unified Table-I Benchmark (8/8 Ray-GN Cells, n=20, 160 Episodes)",
+      "status": "promoted",
+      "model": "wm-300m/1b",
+      "task": "reach+objreach",
+      "hypothesis": "Combining the unclipped identifiable action ball (rho=0.10m) with Ray-GN unlocks positive 300M->1B scaling at 58-218x fewer rollouts than CEM.",
+      "change": "Executed all 8 Table-I Ray-GN L1 runs (seeds 375..991, n=20 each; mod-9 bucketed ObjectReach with 0/20 drops) across 300M/1B x Reach/ObjectReach x rho in {0.1, 0.3}m.",
+      "metrics": {
+        "1b_objreach_r010_final": 0.741,
+        "1b_objreach_r010_ncr": 0.629,
+        "1b_objreach_r010_dT_cm": 5.53,
+        "1b_objreach_r030_final": 0.653,
+        "300m_objreach_r010_final": 0.673,
+        "300m_objreach_r030_final": 0.684,
+        "1b_reach_r010_final": 0.885,
+        "1b_reach_r030_final": 0.901,
+        "300m_reach_r010_final": 0.862,
+        "300m_reach_r030_final": 0.918,
+        "rolls_per_ep": "258-311"
+      },
+      "verdict": "SYNERGISTIC SCALING CONFIRMED (n=20 paired Wilcoxon): Inside rho=0.1m, scaling 300M->1B improves Ray-GN on BOTH tasks: ObjectReach +0.068 Final (0.673->0.741, p=0.028), -31% d_T (8.05->5.53 cm, med 1.06 cm, p=0.011) in 258 rollouts (60-218x fewer than CEM), and Reach +0.023 Final (0.862->0.885) / +0.030 NCR. Outside rho=0.1m (rho=0.3m), 1B stalls on ObjectReach (0.684->0.653, p=0.77) and degrades Reach (0.918->0.901, p=0.040; d_T p=0.024). Single shared Reach saddle seed 442 stalls across all 4 cells (excluding 442: 0.966 on 300M, 0.949 on 1B).",
+      "decision_reason": "Merged all 8/8 cells into strict 4-page IEEE Preliminary Report 2 (experiments/prelim_report_2/prelim_report_2.pdf).",
+      "reels": [],
+      "cards": [
+        "prelim_report_2/figures/fig1_ieee_geometry.png",
+        "prelim_report_2/figures/fig2_ieee_results.png"
+      ]
+    },
+    {
+      "id": "n4_scale_1b_h5_and_next",
+      "parent": "n4_table1_20setup_complete",
+      "stage": "Stage 3C/3D (DONE)",
+      "title": "1B ObstacleReach (4/4 Complete) & 300M ObjectPush — Probe C & Model-Fidelity Ceiling Confirmed",
+      "status": "diagnostic",
+      "model": "wm-1b/300m",
+      "task": "obstacle+push",
+      "hypothesis": "Verify Probe B & Probe C predictions across all 4 planners on 1B ObstacleReach (H=5) and baseline 300M ObjectPush (SCENE=4, n=2).",
+      "change": "Completed and pulled all 4 1B ObstacleReach runs (1b_cem_128, 1b_cem_128_v0, 1b_gn_fd, 1b_cem_gn_v0) + 2 300M ObjectPush runs (300m_cem_128, 300m_cem_gn_v0); HSRN GPU cleanly released to 0 MiB.",
+      "metrics": {
+        "1b_obs_cem128_final": 0.43,
+        "1b_obs_cem128_ncr": 0.231,
+        "1b_obs_cem128_v0_final": 0.391,
+        "1b_obs_cem128_v0_ncr": 0.365,
+        "1b_obs_gn_fd_final": 0.306,
+        "1b_obs_cem_gn_v0_final": 0.292,
+        "300m_push_cem128_final": 0.0,
+        "300m_push_cem_gn_v0_final": 0.0005,
+        "hsrn_gpu_mib": 0
+      },
+      "verdict": "PROBE C & MODEL-BIAS EXPLOITATION CONFIRMED 4/4: On short-horizon 1B ObstacleReach, every planner drops below 300M (CEM-128 0.430 vs 0.493; CEM-V0 0.391 vs 0.556 though NCR jumps +58% 0.231->0.365; Ray-GN 0.306 vs 0.519; CEM->GN V0 0.292 vs 0.585) — stronger local optimizers exploit the misranked detour minimum harder. On 300M ObjectPush (n=2), both CEM-128 (0.000) and CEM->GN V0 (0.001) fail to push the flour bag, confirming contact-model fidelity as the H=5 ceiling.",
+      "decision_reason": "All HSRN RTX 8000 runs finished cleanly (0 MiB GPU). Next for Final Report: H200 compiled bf16 2B/4B scale-up (scripts/run_h200_scaleup.sh) + rank-16 LoRA temporal straightening + wrist anti-contraction on 300M.",
+      "reels": [],
+      "cards": [
+        "prelim_report_2/figures/fig3_ieee_latency.png"
+      ]
+    }
+  ]
+}

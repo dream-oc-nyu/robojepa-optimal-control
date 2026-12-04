@@ -1,0 +1,109 @@
+% Technical Appendix for Preliminary Report 2 (included when \withappendixtrue)
+\clearpage
+\appendices
+
+\section{Algorithm Specification}
+\label{app:alg}
+
+Algorithm~1 specifies \texttt{Ray-GN} and its multi-step view-filtered hybrid. Every candidate plan is evaluated under the same RoboJEPA feature-matching objective $J(U)$ (Eq.~\eqref{eq:mpc}).
+
+\vspace{4pt}
+\noindent\fcolorbox{accentblue}{softbg}{%
+\begin{minipage}{\dimexpr\columnwidth-2\fboxsep-2\fboxrule}
+\footnotesize
+\textbf{Algorithm 1: Ray-Extrapolated Gauss--Newton (\texttt{Ray-GN})}\\[-2pt]
+\rule{\linewidth}{0.4pt}\\[-1pt]
+\textbf{Goal:} Find an action sequence $U \in \mathcal{C}^H$ whose predicted future features $F(U)$ best match the encoded goal $z_{\text{goal}}$, using only forward passes of the frozen predictor $\mathcal{P}$.\\
+\textbf{1. Start inside the calibrated region:} Set $U_0 = 0$ (on $H\!=\!5$, compare $0$ against the shifted previous plan and keep the better one). Compute initial prediction $F_0 = F(U_0)$ and cost $J_0 = J(F_0)$.\\
+\textbf{2. Repeat} for $k = 0, 1, \dots, T_{\max}-1$:\\
+\hspace*{0.7em}(a) \textit{Estimate local sensitivity (Jacobian):} Perturb each action coordinate by a small step $\epsilon$ inside $\mathcal{C}^H$ (central $\pm 2\text{ cm}$ on $H\!=\!1$; forward $3\text{ cm}$ on $H\!=\!5$) and evaluate all perturbations in one parallel forward pass. Finite differences give $J_k \approx \partial F/\partial U$ while smoothing small-scale visual patch noise.\\
+\hspace*{0.7em}(b) \textit{Compute the local Gauss--Newton direction:} Let $r_k = F(U_k) - z_{\text{goal}}$ be the current feature gap. Solve the small constrained least-squares subproblem
+$$\min_{U_k + d \in \mathcal{C}^H} \tfrac{1}{2}\|W_k^{1/2}(J_k d + r_k)\|_2^2 + \tfrac{\lambda_k}{2}\|d\|_2^2$$
+for step $d_k$ (using smooth $\ell_1$ coordinate weights $W_k$ or uniform $\ell_2$ weights; damping $\lambda_k > 0$ prevents unstable jumps).\\
+\hspace*{0.7em}(c) \textit{Sweep the projected ray in one parallel batch:} Because curved latent manifolds shrink the raw $1\times$ step, test six step lengths along the same direction, $U_{\text{try}}(\alpha) = \Pi_{\mathcal{C}}(U_k + \alpha d_k)$ for $\alpha \in \{0.25, 1, 2, 4, 8, 16\}$ (plus three alternate damping steps as fallback), in a single forward pass.\\
+\hspace*{0.7em}(d) \textit{Accept or damp:} If the best trial strictly lowers $J$, accept it and relax damping when large steps succeed (or tighten when small steps win); otherwise increase damping $\lambda_k$ and retry before stopping.\\
+\textbf{Multi-Step Side-Camera Hybrid (\texttt{CEM$\to$GN}, $H\!=\!5$):} Score with View~0 only ($w=(1,0)$) to avoid wrist-camera drift. Sample $64$ random trajectories in one batch to cross non-convex obstacle barriers, select the top $2$ spatially distinct plans, and polish each with $2$ iterations of Algorithm~1.
+\end{minipage}}
+
+\section{Task Definitions, Probes, and Planner Budgets}
+\label{app:defs}
+
+\textbf{Tasks (RoboJEPA Table~14 settings~\cite{zholus2026robojepa}).} All experiments evaluate zero-shot in held-out RoboCasa target kitchens using two cameras (\textbf{View~0}: fixed side camera; \textbf{View~1}: wrist camera), closed-loop context length $2$, and execution prefix $1$:
+\begin{itemize}
+  \item \textbf{\texttt{Reach} ($H\!=\!1$, 5 steps):} Move end-effector to a goal pose $25\text{--}35\text{ cm}$ away (action interface clips at $\pm 10\text{ cm}$/axis).
+  \item \textbf{\texttt{ObjectReach} ($H\!=\!1$, 5 steps):} Grasp a target object (\texttt{banana}, \texttt{can}, or \texttt{mug}) and carry it $11\text{--}26\text{ cm}$ to a goal pose across 9 kitchens (same $\pm 10\text{ cm}$ clip).
+  \item \textbf{\texttt{ObstacleReach} ($H\!=\!5$, 18 steps):} Route the arm $25\text{--}50\text{ cm}$ around an appliance (\texttt{StandMixer}, \texttt{Blender}, \texttt{CoffeeMachine}, \texttt{Toaster}; unclipped $\rho\!=\!0.30\text{ m}$).
+  \item \textbf{\texttt{ObjectPush} ($H\!=\!5$, 18 steps):} Push a flour bag across a target kitchen toward a goal pose (unclipped $\rho\!=\!0.30\text{ m}$).
+\end{itemize}
+
+\textbf{Metrics.} Step reward is $r_t = \max(0, 1 - d_t/d_0)$, where $d_t$ is Euclidean distance to goal ($d_0$ at reset). \textbf{Final $r_T$} is terminal reward; \textbf{NCR} is mean $r_t$ over all steps; \textbf{Eq.\ Fwd} is $\text{rollouts}+2\times\text{backwards}$ per episode; \textbf{In-Loop (s)} spans the first-to-last planning call (includes intermediate simulator steps and ViT-G encoding; excludes initial reset and final step). Dispersions report population SD ($\text{ddof}\!=\!0$).
+
+\textbf{Cross-scale geometry probes ($22\text{M}\!\to\!1\text{B}$, \texttt{ObstacleReach}, $n\!=\!2$).} \emph{Probe~A} measures cosine alignment between autodiff/finite-difference gradients at $U\!=\!0$ and the physical goal direction (on 300M $H\!=\!5$, autodiff is $-0.99$ while $2\text{--}3\text{ cm}$ FD recovers $+0.22$ to $+0.24$; 1B autodiff is $+0.49$). \emph{Probe~B} measures mean cost change $\Delta J$ along 12 random $5\text{ cm}$ directions toward an unrelated \emph{foreign} goal (negative $\Delta J$ reveals goal-free contraction: View~1 hits $-0.052$ on 300M and $-0.035$ on 1B, $-32\%$; View~0 stays $\ge 0$). \emph{Probe~C} compares predicted terminal cost on straight paths versus scripted obstacle detours; 1B's best-scored detour margin flips negative ($-0.0055$, $0/2$ vs.\ $2/2$ on 300M). Table~\ref{tab:hypers} summarizes all planner hyperparameters and per-episode compute budgets.
+
+\begin{table}[h!]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \caption{\textbf{Planner configurations and compute budgets.}}
+  \label{tab:hypers}
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    Planner & Key Settings & Compute / Episode \\
+    \midrule
+    CEM (official) & 15 / 10 iters, 1,024 samples & 56,320 roll.\ (5 steps) \\
+    CEM-3 & 3 iters, 1,024 samples, top-20 & 15,360 roll.\ (5 steps) \\
+    CEM-Heavy & 10 / 6 iters, 256 samples & 8,704 roll.\ (5 steps) \\
+    CEM-128 & 4 iters, 32 samples, top-8 & 640 ($H\!=\!1$) / 2,304 ($H\!=\!5$) \\
+    Adam / L-BFGS ($K\!=\!4$) & 4 starts, 12 Adam / 8 L-BFGS iters & 674--740 eq.\ fwd \\
+    L-BFGS ($K\!=\!32$) & 32 starts, strong-Wolfe L-BFGS & $\approx$5,800--5,900 eq.\ fwd \\
+    Ray-GN ($H\!=\!1$) & Central FD $2\text{ cm}$, 6 iters, $\alpha\!\in\!\{.25..16\}$ & 258--332 roll.\ (0 bwd) \\
+    Ray-GN ($H\!=\!5$) & Forward FD $3\text{ cm}$, 4 iters, cap 140 & 1,605 roll.\ (0 bwd) \\
+    CEM$\to$GN V0 ($H\!=\!5$) & $w\!=\!(1,0)$, 64 prop., $M\!=\!2$, 2 GN iters & 2,759 roll.\ (0 bwd) \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\section{Full Controlled Benchmarks and Negative Controls}
+\label{app:tables}
+
+Table~\ref{tab:fullcontrolled} consolidates all controlled same-GPU (RTX~8000 uncompiled \texttt{fp16}) closed-loop benchmarks on $H\!=\!1$ \texttt{Reach} ($n\!=\!4$, seeds 0--3) and $H\!=\!5$ \texttt{ObstacleReach} ($n\!=\!2$, seeds 0--1), including all rejected negative controls.
+
+\begin{table*}[t]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4.0pt}
+  \caption{\textbf{Complete controlled same-GPU benchmarks (RTX~8000 uncompiled fp16, RoboJEPA paper settings).} Dispersion reports population SD ($\text{ddof}\!=\!0$); for $n\!=\!2$ \texttt{ObstacleReach}, individual seed final rewards (s0 / s1) are listed explicitly. Bold = best among non-stalled planners per block.}
+  \label{tab:fullcontrolled}
+  \begin{tabular}{@{}llrrrrrrrrr@{}}
+    \toprule
+    Scale & Planner & Seeds & Rollouts & Bwd & Eq.\ Fwd & Plan (s) & In-Loop (s) & $d_T$ (cm) $\downarrow$ & Final $r_T$ $\uparrow$ & NCR $\uparrow$ \\
+    \midrule
+    \multicolumn{11}{@{}l}{\textit{$H=1$ Reach ($\rho=0.30\text{ m}$ ball, $n=4$ setups)}} \\
+    22M & CEM-128 & 0--3 & 640 & 0 & 640 & 15 & 36 & $2.08 \pm 1.10$ & $0.930 \pm 0.033$ & $0.747 \pm 0.073$ \\
+    22M & CEM-Heavy & 0--3 & 8,704 & 0 & 8,704 & 190 & 209 & $0.90 \pm 0.16$ & $0.969 \pm 0.007$ & $0.816 \pm 0.037$ \\
+    22M & \textbf{Ray-GN (L1, ours)} & 0--3 & 304 & 0 & \textbf{304} & \textbf{6} & \textbf{24} & $\mathbf{0.55 \pm 0.33}$ & $\mathbf{0.980 \pm 0.012}$ & $\mathbf{0.822 \pm 0.037}$ \\
+    \midrule
+    300M & Plain GN ($1\times$ step, ablation) & 0--3 & 215 & 0 & 215 & 23 & 43 & $24.79 \pm 2.06$ & $0.146 \pm 0.075$ & $0.090 \pm 0.044$ \\
+    300M & Ray-GN (L1, View 0 only --- neg.) & 0--3 & 347 & 0 & 347 & 27 & 48 & $11.36 \pm 15.05$ & $0.676 \pm 0.395$ & $0.499 \pm 0.297$ \\
+    300M & CEM-128 & 0--3 & 640 & 0 & 640 & 39 & 64 & $3.19 \pm 2.21$ & $0.890 \pm 0.077$ & $0.697 \pm 0.096$ \\
+    300M & Adam (autodiff, $K\!=\!4$) & 0--3 & 260 & 240 & 740 & 84 & 108 & $1.23 \pm 0.37$ & $0.958 \pm 0.012$ & $0.827 \pm 0.050$ \\
+    300M & L-BFGS (autodiff, $K\!=\!4$) & 0--3 & 238 & 218 & 674 & 77 & 99 & $10.52 \pm 16.40$ & $0.723 \pm 0.418$ & $0.668 \pm 0.251$ \\
+    300M & CEM-Heavy & 0--3 & 8,704 & 0 & 8,704 & 527 & 557 & $0.58 \pm 0.13$ & $0.980 \pm 0.006$ & $\mathbf{0.854 \pm 0.023}$ \\
+    300M & \textbf{Ray-GN (L1, ours)} & 0--3 & 278 & 0 & \textbf{278} & \textbf{22} & \textbf{41} & $0.38 \pm 0.13$ & $0.987 \pm 0.006$ & $0.838 \pm 0.023$ \\
+    300M & \textbf{Ray-GN (L2, ours)} & 0--3 & 308 & 0 & 308 & 24 & 45 & $\mathbf{0.33 \pm 0.16}$ & $\mathbf{0.988 \pm 0.006}$ & $0.838 \pm 0.052$ \\
+    \midrule
+    1B & CEM-128 & 0--3 & 640 & 0 & 640 & 76 & 102 & $4.49 \pm 1.26$ & $0.844 \pm 0.045$ & $0.733 \pm 0.015$ \\
+    1B & \textbf{Ray-GN (L1, ours)} & 0--3 & 332 & 0 & 332 & 52 & \textbf{70} & $2.26 \pm 1.37$ & $0.921 \pm 0.048$ & $\mathbf{0.761 \pm 0.029}$ \\
+    1B & \textbf{Ray-GN (L2, ours)} & 0--3 & 324 & 0 & \textbf{324} & \textbf{49} & 72 & $\mathbf{1.32 \pm 0.71}$ & $\mathbf{0.956 \pm 0.022}$ & $0.720 \pm 0.118$ \\
+    \midrule
+    \multicolumn{11}{@{}l}{\textit{$H=5$ ObstacleReach (18 steps, 15D plans, $n=2$ setups unless noted; scored by Final $r_T$)}} \\
+    300M & CEM-128 (Dual) & 0, 1 & 2,304 & 0 & 2,304 & 750 & 948 & $24.42 \pm 11.79$ & $0.493\;(0.722/0.264)$ & $0.462 \pm 0.216$ \\
+    300M & Ray-GN (15D, Dual) & 0, 1 & 1,605 & 0 & \textbf{1,605} & \textbf{576} & \textbf{756} & $22.92 \pm 5.26$ & $0.519\;(0.611/0.428)$ & $0.435 \pm 0.023$ \\
+    300M & CEM-128 (View 0) & 0, 1 & 2,304 & 0 & 2,304 & 748 & 937 & $21.43 \pm 10.65$ & $0.556\;(0.763/0.349)$ & $\mathbf{0.466 \pm 0.192}$ \\
+    300M & \textbf{CEM$\to$GN (View 0)} & 0, 1 & 2,759 & 0 & 2,759 & 917 & 1,096 & $\mathbf{19.37 \pm 6.06}$ & $\mathbf{0.585}\;(0.441/0.730)$ & $0.324 \pm 0.095$ \\
+    300M & Coarse-to-fine GN (neg.) & 0, 1 & 1,118 & 0 & 1,118 & 148 & 321 & $30.08 \pm 17.23$ & $0.378\;(0.717/0.039)$ & $0.296 \pm 0.261$ \\
+    300M & Normalized-change cost (neg., $n\!=\!1$) & 0 & 1,355 & 0 & 1,355 & 486 & 594 & $60.13$ & $0.000$ & $0.000$ \\
+    \bottomrule
+  \end{tabular}
+\end{table*}

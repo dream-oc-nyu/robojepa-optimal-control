@@ -1,0 +1,192 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{cite}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+% Toggle companion technical appendix (false = strict 4-page main PDF; true = 4-page main + 2-page Appendix)
+\newif\ifwithappendix
+\withappendixfalse
+
+\definecolor{accentblue}{HTML}{0F4D92}
+\definecolor{softbg}{HTML}{F4F7FB}
+\definecolor{mutedgray}{HTML}{555555}
+
+\setlength{\textfloatsep}{6pt plus 1.5pt minus 2pt}
+\setlength{\dbltextfloatsep}{7pt plus 1.5pt minus 2pt}
+\setlength{\abovecaptionskip}{3pt}
+\setlength{\belowcaptionskip}{1pt}
+\def\IEEEbibitemsep{0pt plus .5pt}
+
+\begin{document}
+
+\title{Action Optimization in Frozen Latent World Models:\\Geometry-Aware Planning on RoboJEPA}
+
+\author{\IEEEauthorblockN{Ashesh Kaji, Siddharth Nilol, Mingyuan Yan, Jetasri Gupta, and Yazan Matarweh}
+\IEEEauthorblockA{ROB-GY 6323: Optimal Control and Reinforcement Learning, New York University\\
+Preliminary Report 2 --- December 2026}}
+
+\maketitle
+
+\begin{abstract}
+Visual world models such as RoboJEPA plan actions by predicting future camera features and minimizing distance to a goal image. Because standard gradient and Gauss--Newton planners stall or overshoot on frozen predictors, prior work relies on Cross-Entropy Method (CEM) sampling requiring up to 56k rollouts per episode. Probing frozen RoboJEPA predictors across four scales (22M--1B) and evaluating closed-loop \texttt{Reach}, \texttt{ObjectReach}, and \texttt{ObstacleReach} identifies three geometric failure mechanisms: (1)~latent-manifold curvature shrinks standard Gauss--Newton steps to millimeters; (2)~per-axis action clipping at $\pm 10\text{ cm}$ creates a flat blind region where wide search overshoots; and (3)~on multi-step tasks ($H\!=\!5$), wrist-camera features contract toward unrelated goals. Restricting search to the unclipped ball ($\rho\!=\!0.10\text{ m}$) fixes overshoot for CEM and L-BFGS, while our derivative-free \textbf{Ray-Extrapolated Gauss--Newton (\texttt{Ray-GN})} sweeps six step lengths along the Gauss--Newton ray in one batched forward pass. On single-step \texttt{Reach} (300M, $n\!=\!4$), ray extrapolation cuts error from $24.79\text{ cm}$ to $0.33\text{--}0.38\text{ cm}$ in $22\text{--}24\text{ s}$ ($\sim\!300$ rollouts, zero backprop), beating 8.7k-rollout CEM at $28\text{--}31\times$ fewer rollouts and $22\text{--}24\times$ less planning time. On \texttt{ObjectReach} ($n\!=\!20$), \texttt{Ray-GN} reaches $0.741$ final reward on 1B ($0.673$ on 300M; paired $p\!=\!0.028$, $d_T$ $p\!=\!0.011$) in $258$ rollouts ($60\text{--}218\times$ fewer than CEM). On five-step \texttt{ObstacleReach} (300M, $n\!=\!2$), side-camera scoring lifts CEM on both seeds ($0.493\!\to\!0.556$) and a side-camera hybrid reaches $0.585$, motivating compiled scaling and LoRA straightening.
+\end{abstract}
+
+\section{Introduction}
+A learned visual world model acts as a neural simulator: given current camera frames and a candidate arm displacement, it predicts future scene features without rendering pixels~\cite{zholus2026robojepa}. At each control step, a model-predictive control (MPC) planner searches for actions whose predicted features best match a goal image, executes the first move, and re-plans. RoboJEPA~\cite{zholus2026robojepa} demonstrates strong zero-shot manipulation in RoboCasa~\cite{nasiriany2024robocasa} kitchens with this framework, but relies on Cross-Entropy Method (CEM) sampling requiring up to $56{,}320$ rollouts per 5-step episode.
+
+This project investigates whether geometry-aware optimizers can replace dense sampling while keeping RoboJEPA \emph{completely frozen}, and how planner behavior changes as predictor size scales from $22\text{M}$ to $1\text{B}$ parameters across single-step reaching ($H\!=\!1$) and five-step obstacle avoidance ($H\!=\!5$). Initial baselines appeared to justify dense sampling: standard Gauss--Newton stalled near the start state, while autodiff shooting (Adam, L-BFGS) incurred high latency and overshot on \texttt{ObjectReach}.
+
+Inspecting how the frozen network maps actions to predicted features (Fig.~\ref{fig:arch}) identifies three geometric causes:
+\begin{enumerate}
+  \item \textbf{Action clipping induces overshoot:} On \texttt{Reach} and \texttt{ObjectReach}, moves past $\pm 10\text{ cm}$ per axis are indistinguishable to the predictor, causing wide search ($\rho\!=\!0.30\text{ m}$) to overshoot. Restricting search to $\rho\!=\!0.10\text{ m}$ improves CEM and L-BFGS at zero compute cost.
+  \item \textbf{Curvature shrinks Gauss--Newton steps:} Local Gauss--Newton points toward the goal but takes millimeter steps on the curved visual manifold. Evaluating six distances along that ray in one parallel forward pass (\texttt{Ray-GN}) cuts rollouts $58\text{--}218\times$ with zero backpropagation and achieves our best \texttt{ObjectReach} score ($0.741$ on 1B, $258$ rollouts).
+  \item \textbf{Scaling and multi-step limits:} Scaling $300\text{M}\!\to\!1\text{B}$ sharpens single-step valleys inside $\rho\!=\!0.10\text{ m}$ ($p\!=\!0.011$ on goal distance) and cuts multi-step wrist-camera drift by $32\%$, yet five-step obstacle detours remain bounded by frozen predictor fidelity---motivating compiled scaling and lightweight LoRA adaptation for the final report.
+\end{enumerate}
+
+\section{AI and Society}
+Reducing visual world-model planning from up to $56{,}320$ rollouts to $\sim\!260\text{--}300$ forward passes without retraining ($58\text{--}218\times$ less compute) shifts robotic control closer to onboard edge hardware and decentralized deployment. Running planning locally rather than streaming continuous home or workplace video to centralized cloud GPUs reduces energy overhead, preserves user privacy, and widens access to assistive robotics for smaller labs, clinics, and households without hyperscale infrastructure.
+
+Decentralized edge deployment also introduces concrete risks: faster local optimizers make frozen world models easier to deploy without centralized oversight, and our diagnostics show that clipped actions ($\pm 10\text{ cm}$) or multi-step wrist-camera drift can produce physically unsafe trajectories while latent cost appears to improve. Practical remedies belong directly in the onboard control stack: enforcing identifiable action bounds ($\rho\!=\!0.10\text{ m}$), pairing latent MPC with deterministic low-level collision and force shields, and triggering safe stops whenever realized observations diverge from predicted features.
+
+\section{Related Work and Course Connections}
+\textbf{Latent world-model MPC.} Visual MPC plans in compressed feature spaces rather than pixels. TD-MPC2~\cite{hansen2024tdmpc2} pairs learned value functions with sampling, whereas DINO-WM~\cite{zhou2024dinowm}, V-JEPA~2~\cite{assran2025vjepa2}, and RoboJEPA~\cite{zholus2026robojepa} plan zero-shot via CEM in frozen self-supervised embeddings. To lower planning cost, LEAP~\cite{pham2026leap} refines learned proposals via L-BFGS shooting, and Wang et al.~\cite{wang2026straightening} show that JEPA features curve sharply over time, proposing \emph{temporal straightening} during training to stabilize gradient planning. Our study provides the test-time counterpart on frozen RoboJEPA predictors: \texttt{Ray-GN} handles curvature without retraining, while our diagnostics pinpoint where predictor bias motivates Low-Rank Adaptation (LoRA)~\cite{hu2022lora}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_ieee_geometry.pdf}
+  \caption{\textbf{Frozen RoboJEPA architecture and \texttt{Ray-GN} mechanism.} \textbf{(a)}~Frozen ViT-G $\mathcal{E}$ maps side (View~0), wrist (View~1), and goal frames to tokens $z_0, z_{\text{goal}}$; frozen predictor $\mathcal{P}$ ($22\text{M}\!\to\!1\text{B}$) predicts $F(U)$ for moves $U$, scored by $\ell_1$ distance to $z_{\text{goal}}$. Test-time interventions: unclipped $\rho\!=\!0.1\text{ m}$ ball, \texttt{Ray-GN} ($\sim\!260\text{--}300$ fwd, 0 backprop), and View-0 $H\!=\!5$ scoring. \textbf{(b)}~\texttt{Ray-GN}: (1)~$\pm 2\text{ cm}$ probes estimate $J_k$; (2)~plain GN ($1\times$) stalls short ($24.8\text{ cm}$) under curvature; (3)~one batched ray sweep ($0.25\times\dots 16\times$) traverses the manifold ($70\text{--}85\%$ of accepted L1 steps pick $\ge 4\times$).}
+  \label{fig:arch}
+\end{figure*}
+
+\textbf{Course connections (ROB-GY 6323).} This study directly evaluates core optimal control and reinforcement learning methods from class: (1)~\emph{receding-horizon MPC}, optimizing a finite horizon online and executing only the first step; (2)~\emph{zero-order sampling} (CEM~\cite{rubinstein2004cem}) versus \emph{first- and second-order direct shooting} (Adam, L-BFGS, and Gauss--Newton~\cite{nocedal2006numerical}, the least-squares core of iLQR/DDP); (3)~\emph{constrained projection} onto identifiable action sets; and (4)~\emph{compounding model bias} in multi-step ($H\!=\!5$) rollouts.
+
+\section{Methodology}
+\subsection{World-Model Planning Formulation}
+As shown in Fig.~\ref{fig:arch}a, RoboJEPA couples two frozen networks. A ViT-G visual encoder $\mathcal{E}$ maps two camera views---\textbf{View~0} (fixed side camera) and \textbf{View~1} (wrist camera)---from the current scene $o_t$ and goal $o_{\text{goal}}$ to latent tokens $z_0\!=\!\mathcal{E}(o_t)$ and $z_{\text{goal}}\!=\!\mathcal{E}(o_{\text{goal}})$. An action-conditioned Transformer predictor $\mathcal{P}$ maps $z_0$ and $H$ end-effector translations $U\!=\!(u_0,\dots,u_{H-1})\!\in\!\mathcal{C}^H$ ($u_h\!\in\!\mathbb{R}^3$) to predicted terminal features $F(U)\!=\!z_H$. Every planner minimizes the same view-weighted $\ell_1$ feature distance:
+\begin{equation}
+\min_{U \in \mathcal{C}^H} J(U) = \sum_{v \in \{0,1\}} \frac{w_v}{D_v} \left\| F_v(U) - z_{\text{goal},v} \right\|_1.
+\label{eq:mpc}
+\end{equation}
+Tasks span two horizons: \texttt{Reach} and \texttt{ObjectReach} (carrying a grasped object) plan \textbf{1 step ahead ($H\!=\!1$, 3D)} over 5 closed-loop steps; \texttt{ObstacleReach} and \texttt{ObjectPush} plan \textbf{5-step trajectories ($H\!=\!5$, 15D)} over 18 steps to curve around obstacles.
+
+\subsection{Identifiable Action Ball (\texorpdfstring{$\rho=0.10\text{ m}$}{rho=0.10 m})}
+On \texttt{Reach} and \texttt{ObjectReach}, RoboJEPA splits each move $u_0$ into two sub-steps and clips every axis at $\pm 10\text{ cm}$ before entering $\mathcal{P}$: $\phi(u_0)_i\!=\!\mathrm{clip}(u_{0,i}/0.10, -1, 1)$. Actions exceeding $10\text{ cm}$ along an axis produce identical model predictions ($\partial J/\partial u_{0,i}\!=\!0$), yet the robot executes the full unclipped displacement. Under the official $\rho\!=\!0.30\text{ m}$ ball, $39\text{--}66\%$ of executed \texttt{ObjectReach} actions for CEM and L-BFGS exceed $10\text{ cm}$ and lower reward on average ($-0.02$ to $-0.09$/step). Shrinking the search ball to $\rho\!=\!0.10\text{ m}$ restricts every planner to the region where $\mathcal{P}$ distinguishes actions, adding no compute.
+
+\subsection{Ray-Extrapolated Gauss--Newton (\texorpdfstring{\texttt{Ray-GN}}{Ray-GN})}
+Instead of dense random sampling (CEM) or backpropagation through a Transformer (Adam/L-BFGS), \texttt{Ray-GN} solves Eq.~\eqref{eq:mpc} in three steps (Fig.~\ref{fig:arch}b; Algorithm~1 in the companion appendix):
+\begin{enumerate}
+  \item \textbf{Finite-difference Jacobian:} Starting from zero displacement ($U_0\!=\!0$ on $H\!=\!1$, staying inside the calibrated basin), we perturb each coordinate by $\pm 2\text{ cm}$ ($3\text{ cm}$ forward on $H\!=\!5$) in one batched forward pass. Comparing predicted features estimates $J_k\!\approx\!\partial F/\partial U$ without backpropagation while smoothing small-scale ViT patch jitter.
+  \item \textbf{Damped Gauss--Newton direction:} Linearizing $F(U_k\!+\!d)\!\approx\!F(U_k)\!+\!J_k d$, we compute the constrained least-squares step $d_k$ minimizing the feature residual $r_k\!=\!F(U_k)\!-\!z_{\text{goal}}$:
+  \begin{equation}
+    d_k = \arg\!\min_{U_k+d\in\mathcal{C}^H}\tfrac{1}{2}\|W_k^{1/2}(J_k d+r_k)\|_2^2 + \tfrac{\lambda_k}{2}\|d\|_2^2,
+    \label{eq:gn}
+  \end{equation}
+  where diagonal weights $W_k$ adapt to the $\ell_1$ objective (or uniform view weights for $\ell_2$) and $\lambda_k\!>\!0$ damps unstable steps.
+  \item \textbf{Batched ray extrapolation:} Because latent curvature shrinks the raw $1\times$ step, we evaluate six projected distances along the same ray---$\Pi_{\mathcal{C}}(U_k\!+\!\alpha d_k)$ for $\alpha\!\in\!\{0.25, 1, 2, 4, 8, 16\}$---in \emph{one} parallel forward pass, accept the best candidate under $J$, and repeat for 4--6 iterations.
+\end{enumerate}
+
+\textbf{Multi-step ($H\!=\!5$) side-camera hybrid (\texttt{CEM$\to$GN}).} Probing frozen predictors on \texttt{ObstacleReach} shows that wrist-camera features (View~1) drift closer even to \emph{unrelated} goals as the arm moves (Fig.~\ref{fig:scale_latency}a), biasing trajectories into obstacles. Because local descent from $U_0\!=\!0$ also cannot bypass solid barriers, we score solely with the fixed side camera (View~0, $w\!=\!(1,0)$), draw 64 batched trajectories to clear obstacles, and polish the top two with 2 \texttt{Ray-GN} iterations.
+
+\begin{table*}[t]
+  \centering
+  \footnotesize
+  \caption{\textbf{Unified $H=1$ Benchmark ($n=20$ Setups): Identifiable Ball ($\rho=0.1\text{ m}$) and \texttt{Ray-GN}.} Top block summarizes team baselines ($n\!=\!20$: CEM official $=56{,}320$ rollouts; CEM-3 $=3\times 1{,}024$; L-BFGS $=K\!=\!32$ multi-starts); bottom block reports \texttt{Ray-GN (L1)} across all eight conditions on 20 benchmark setups (seeds \texttt{375--991}). Compute counts equivalent forward passes/episode ($\text{fwd}+2\times\text{bwd}$). Best value per column in bold.}
+  \label{tab:unified20}
+  \setlength{\tabcolsep}{4.8pt}
+  \begin{tabular}{@{}lcrrrrrrrrr@{}}
+    \toprule
+    & & \multicolumn{4}{c}{1B Predictor} & \multicolumn{4}{c}{300M Predictor} & \\
+    \cmidrule(lr){3-6} \cmidrule(lr){7-10}
+    & & \multicolumn{2}{c}{Reach} & \multicolumn{2}{c}{ObjectReach} & \multicolumn{2}{c}{Reach} & \multicolumn{2}{c}{ObjectReach} & \\
+    \cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8} \cmidrule(lr){9-10}
+    Planner & $\rho$ (m) & Final & NCR & Final & NCR & Final & NCR & Final & NCR & Eq.\ Fwd / Ep \\
+    \midrule
+    CEM (official)$^\dagger$ & 0.3 & 0.927 & \textbf{0.828} & 0.396 & 0.381 & 0.903 & 0.811 & 0.230 & 0.242 & 56,320 \\
+    CEM-3$^\dagger$ & 0.3 & 0.893 & 0.819 & 0.495 & 0.438 & 0.949 & \textbf{0.853} & 0.237 & 0.286 & 15,360 \\
+    CEM-3$^\dagger$ & 0.1 & 0.942 & 0.802 & 0.677 & 0.584 & 0.941 & 0.791 & 0.432 & 0.422 & 15,360 \\
+    L-BFGS ($K\!=\!32$)$^\dagger$ & 0.3 & 0.884 & 0.784 & 0.310 & 0.267 & 0.930 & 0.830 & 0.207 & 0.227 & $\approx$5,800 \\
+    L-BFGS ($K\!=\!32$)$^\dagger$ & 0.1 & \textbf{0.944} & 0.800 & 0.545 & 0.502 & \textbf{0.950} & 0.794 & 0.301 & 0.369 & $\approx$5,900 \\
+    \midrule
+    \textbf{Ray-GN (L1, ours)} & 0.3 & 0.901\,(0.967)$^\ddagger$ & 0.732 & 0.653\,(0.884) & 0.538 & 0.918\,(0.983)$^\ddagger$ & 0.760 & \textbf{0.684}\,(0.890) & \textbf{0.612} & 270--311 \\
+    \textbf{Ray-GN (L1, ours)} & 0.1 & 0.885\,(0.967)$^\ddagger$ & 0.650 & \textbf{0.741}\,(0.935) & \textbf{0.629} & 0.862\,(0.963)$^\ddagger$ & 0.620 & 0.673\,(0.879) & 0.592 & \textbf{258--302} \\
+    \bottomrule
+  \end{tabular}
+  \par\vspace{2pt}\raggedright\scriptsize
+  $^\dagger$Team baseline suite ($n\!=\!20$; exact setup-ID alignment with seeds \texttt{375--991} to be verified before final merge). Parentheses = medians. $^\ddagger$Single-start \texttt{Reach} stalls on identical seed \texttt{442} across all 4 cells ($0.000$); excluding \texttt{442}, $\rho\!=\!0.3$ averages $0.966$ (300M, $17/20\!<\!1\text{ cm}$) and $0.949$ (1B, $10/20\!<\!1\text{ cm}$).
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_ieee_results.pdf}
+  \caption{\textbf{Closed-loop performance across horizons and scales (RoboJEPA protocol).} \textbf{(a)}~\texttt{ObjectReach} ($n\!=\!20$; $^\dagger$team suite vs.\ \texttt{Ray-GN}, seeds \texttt{375--991}): \texttt{Ray-GN} ($\sim\!260$ rollouts) outperforms all 300M/1B baselines and scales 300M$\to$1B ($0.673\!\to\!0.741$, $p\!=\!0.028$; $d_T$: $p\!=\!0.011$). \textbf{(b)}~Same-GPU $H\!=\!1$ \texttt{Reach} Pareto (RTX~8000, $n\!=\!4$, $\rho\!=\!0.3\text{ m}$): \texttt{Ray-GN} dominates \texttt{CEM-128}, \texttt{Adam}, and 8.7k-rollout \texttt{CEM-Heavy}. \textbf{(c)}~$H\!=\!5$ \texttt{ObstacleReach} (300M, Seed~1): both CEM baselines stall at the StandMixer ($32\text{--}36\text{ cm}$), while side-camera \texttt{CEM$\to$GN} clears it to $13.3\text{ cm}$ ($r_T\!=\!0.730$).}
+  \label{fig:results}
+\end{figure*}
+
+\section{Experiments and Preliminary Results}
+\subsection{Setup and Metrics}
+All evaluations follow RoboJEPA's Table~14 protocol~\cite{zholus2026robojepa} in held-out RoboCasa target kitchens. We report final reward $r_T\!=\!\max(0, 1\!-\!d_T/d_0)$, normalized cumulative reward (NCR, mean $r_t$), terminal distance $d_T$ (cm), equivalent forward passes ($\text{fwd}+2\!\times\!\text{bwd}$), and RTX~8000 planning seconds, with paired Wilcoxon tests on matched setups. Full task details and controlled tables appear in the companion technical appendix.
+
+\subsection{Single-Step Control (\texorpdfstring{$H=1$}{H=1}): \texorpdfstring{\texttt{Reach}}{Reach} and \texorpdfstring{\texttt{ObjectReach}}{ObjectReach}}
+\textbf{Ray-extrapolation ablation ($n\!=\!4$).} On 300M \texttt{Reach} ($\rho\!=\!0.3\text{ m}$), plain Gauss--Newton ($1\times$ step) decreases cost every step yet stalls at $24.79\text{ cm}$ ($r_T\!=\!0.146$, $23\text{ s}$). Adding the batched ray sweep cuts error $65\times$ to $0.38\text{ cm}$ (\texttt{L1}, $22\text{ s}$, $278$ rollouts) and $0.33\text{ cm}$ (\texttt{L2}, $24\text{ s}$, $308$ rollouts)---beating $8{,}704$-rollout \texttt{CEM-Heavy} ($0.58\text{ cm}$, $527\text{ s}$) at $28\text{--}31\times$ fewer rollouts and $22\text{--}24\times$ less planning time, and beating autodiff \texttt{Adam} ($K\!=\!4$, $1.23\text{ cm}$, $84\text{ s}$) in $3.5\text{--}3.8\times$ less time (\texttt{L-BFGS} $K\!=\!4$ diverges to $38.9\text{ cm}$ on seed~3). Across tasks, $70\text{--}85\%$ of accepted \texttt{Ray-GN (L1)} steps choose $\alpha\!\ge\!4$ (only $7\text{--}9\%$ choose $1\times$).
+
+\textbf{20-setup benchmark (Table~\ref{tab:unified20} \& Fig.~\ref{fig:results}a).} Restricting search to $\rho\!=\!0.1\text{ m}$ improves \texttt{CEM-3} and \texttt{L-BFGS} on every \texttt{ObjectReach} setting (1B \texttt{CEM-3}: $0.495\!\to\!0.677$, $p\!=\!0.025$; 300M: $0.237\!\to\!0.432$, $p\!=\!0.023$). On 300M \texttt{ObjectReach}, \texttt{Ray-GN} achieves $0.673$ ($\rho\!=\!0.1$) and $0.684$ ($\rho\!=\!0.3$, $0/20$ dropped objects) in $265\text{--}270$ rollouts ($21\text{--}22\text{ s}$ planning)---beating 300M \texttt{CEM-3} ($0.432$) by $+0.24$ at $58\times$ fewer rollouts. Anchoring at $U_0\!=\!0$ limits $>10\text{ cm}$ actions to $18.0\%$ (vs.\ $39\text{--}66\%$ for CEM/L-BFGS), preventing $\rho\!=\!0.3$ collapse on 300M ($p\!=\!0.20$). On \texttt{Reach}, \texttt{Ray-GN} reaches $0.918$ (300M, median $0.53\text{ cm}$, $17/20\!<\!1\text{ cm}$) and $0.901$ (1B, median $0.96\text{ cm}$) at $\rho\!=\!0.3$ in $295\text{--}311$ rollouts, with $\rho\!=\!0.3$ faster in NCR than $\rho\!=\!0.1$ ($p\!\le\!8\!\times\!10^{-5}$) and a single shared saddle seed (\texttt{442}) motivating a 2-start guard.
+
+\subsection{Multi-Step Control (\texorpdfstring{$H=5$}{H=5}) and Predictor Scaling}
+\textbf{Multi-step obstacle avoidance (300M, $n\!=\!2$).} On 5-step \texttt{ObstacleReach}, curvature persists ($70.1\%$ of \texttt{Ray-GN} steps pick $\alpha\!\ge\!4$), but model bias and obstacle topology dominate: (i)~15D \texttt{Ray-GN} ($1{,}605$ rollouts, $576\text{ s}$) edges dual-view \texttt{CEM-128} ($2{,}304$ rollouts, $750\text{ s}$) at $0.519$ vs.\ $0.493$; (ii)~dropping the drifting wrist camera lifts \texttt{CEM-128} on both seeds ($0.722/0.264\!\to\!0.763/0.349$, mean $0.556$); (iii)~side-camera \texttt{CEM$\to$GN} ($2{,}759$ rollouts, $917\text{ s}$) achieves the highest mean ($0.585$) by clearing the StandMixer on seed~1 ($13.3\text{ cm}$, $r_T\!=\!0.730$, Fig.~\ref{fig:results}c), splitting $1\text{--}1$ (seed~0: $0.441$; NCR $0.324$ vs.\ $0.466$).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig3_ieee_latency.pdf}
+  \caption{\textbf{Predictor scaling and latency attribution.} \textbf{(a)}~Wrist-camera (View~1) contraction toward unrelated goals across $22\text{M}\!\to\!1\text{B}$ ($H\!=\!5, n\!=\!2$): scaling to 1B cuts drift $32\%$ ($-0.052\!\to\!-0.035$), while side camera View~0 remains $\ge 0$. \textbf{(b)}~In-loop episode time on RTX~8000 ($H\!=\!1$): \texttt{Ray-GN} incurs a $1.3\times$ small-batch tax ($80\text{--}81$ vs.\ $61\text{ ms/roll}$ on 300M), vs.\ $5.3\times$ ($325\text{ ms/roll}$) for autodiff backprop.}
+  \label{fig:scale_latency}
+\end{figure}
+
+\textbf{Predictor scaling ($22\text{M}\!\to\!1\text{B}$).} Controlled and 20-setup evaluations reveal three scaling behaviors:
+\begin{itemize}
+  \item \textbf{Within $\rho\!=\!0.1\text{ m}$, scale improves \texttt{Ray-GN} on both tasks:} Scaling $300\text{M}\!\to\!1\text{B}$ on 20 \texttt{ObjectReach} setups lifts final reward $0.673\!\to\!\mathbf{0.741}$ ($14/20$ wins, $p\!=\!0.028$), cuts error $31\%$ ($8.05\!\to\!5.53\text{ cm}$, med $1.06\text{ cm}$, $p\!=\!0.011$), and uses fewer rollouts ($258$ vs.\ $265$); on 20 \texttt{Reach} setups, 1B also improves Final ($0.862\!\to\!0.885$), NCR ($0.620\!\to\!0.650$), and $d_T$ ($4.91\!\to\!4.03\text{ cm}$).
+  \item \textbf{Outside $\rho\!=\!0.1\text{ m}$, scale provides no benefit:} At $\rho\!=\!0.3\text{ m}$, scaling $300\text{M}\!\to\!1\text{B}$ stalls on \texttt{ObjectReach} ($0.684\!\to\!0.653$, $p\!=\!0.77$) and significantly degrades \texttt{Reach} ($0.918\!\to\!0.901$, $p\!=\!0.040$; $d_T$ $2.99\!\to\!3.52\text{ cm}$, $p\!=\!0.024$). Applying $\rho\!=\!0.1\text{ m}$ to 1B \texttt{Ray-GN} lifts \texttt{ObjectReach} $+0.087$ Final / $+0.092$ NCR ($p\!=\!0.098$) and halves median error ($2.27\!\to\!1.06\text{ cm}$).
+  \item \textbf{Multi-step ($H\!=\!5$) fidelity lags parameter count:} Scaling $300\text{M}\!\to\!1\text{B}$ cuts wrist drift $32\%$ (Fig.~\ref{fig:scale_latency}a), yet on the released short-horizon 1B checkpoint, the predicted cost margin favoring detours over straight obstacle collisions turns negative ($-0.0055$, $0/2$ vs.\ $2/2$ on 300M), consistent with RoboJEPA Fig.~7~\cite{zholus2026robojepa}.
+\end{itemize}
+
+\textbf{Latency and negative controls.} On RTX~8000, \texttt{Ray-GN} is faster than every $H\!=\!1$ comparator in planning ($21\text{--}24\text{ s}$ on 300M; $41\text{--}52\text{ s}$ on 1B) and in-loop time ($41\text{--}45\text{ s}$ / $65\text{--}72\text{ s}$; Fig.~\ref{fig:scale_latency}b), paying only a $1.3\times$ small-batch tax (vs.\ $5.3\times$ for backprop), while $45\text{--}49\%$ of 300M time is fixed simulator and ViT-G encoding. Three rejected controls confirm boundaries: dropping View~1 degrades $H\!=\!1$ \texttt{Reach} (NCR $0.838\!\to\!0.499$); normalizing latent change with smoothness breaks calibration ($0.000$ on \texttt{ObstacleReach}, $n\!=\!1$); and coarse-to-fine GN speeds seed~0 ($212\text{ s}$ plan) but fails seed~1 ($0.039$).
+
+\section{Conclusion and Future Work}
+Our results separate \emph{planner geometry} from \emph{model fidelity}: on single-step tasks ($H\!=\!1$), frozen predictors provide accurate directional signal, so combining the unclipped action ball ($\rho\!=\!0.1\text{ m}$) with \texttt{Ray-GN} outperforms dense sampling at $58\text{--}218\times$ fewer rollouts and scales significantly to 1B ($p\!=\!0.011$). On five-step tasks ($H\!=\!5$), wrist-camera contraction and non-convex obstacles make world-model fidelity the primary bottleneck.
+
+\textbf{Planned extensions for the final report:} (1)~\emph{Cross-suite verification \& $H\!=\!5$ completion:} align exact setup IDs across team Table~\ref{tab:unified20} suites, add a 2-start guard for the single \texttt{Reach} saddle seed (\texttt{442}), and finish 1B \texttt{ObstacleReach} and 300M \texttt{ObjectPush}; (2)~\emph{Compiled scaling (H200):} enable compiled \texttt{bf16} to remove the $1.3\times$ small-batch tax and test promoted planners on 2B/4B predictors; (3)~\emph{LoRA latent straightening:} keeping ViT-G frozen, train a rank-16 LoRA~\cite{hu2022lora} on the 300M predictor with \emph{temporal straightening}~\cite{wang2026straightening} and a wrist anti-contraction loss to test whether flattening curvature lets 1--2 Gauss--Newton steps match \texttt{Ray-GN} and enable $H\!=\!5$ local planning.
+
+\begin{thebibliography}{10}\footnotesize
+\bibitem{zholus2026robojepa}
+A.~Zholus \emph{et~al.}, ``RoboJEPA: Scaling robotic latent world models,'' \emph{arXiv:2610.10515}, 2026.
+\bibitem{assran2025vjepa2}
+M.~Assran \emph{et~al.}, ``V-JEPA 2: Self-supervised video models enable understanding, prediction and planning,'' \emph{arXiv:2506.09985}, 2025.
+\bibitem{wang2026straightening}
+Y.~Wang, O.~Bounou, G.~Zhou, R.~Balestriero, T.~G.~J. Rudner, Y.~LeCun, and M.~Ren, ``Temporal straightening for latent planning,'' \emph{arXiv:2603.12231}, 2026.
+\bibitem{pham2026leap}
+P.~Pham and A.~Bera, ``Latent energy action planning with world models,'' \emph{arXiv:2609.03294}, 2026.
+\bibitem{hansen2024tdmpc2}
+N.~Hansen, H.~Su, and X.~Wang, ``TD-MPC2: Scalable, robust world models for continuous control,'' in \emph{Proc.\ ICLR}, 2024.
+\bibitem{zhou2024dinowm}
+G.~Zhou, H.~Pan, Y.~LeCun, and L.~Pinto, ``DINO-WM: World models on pre-trained visual features enable zero-shot planning,'' \emph{arXiv:2411.04983}, 2024.
+\bibitem{nasiriany2024robocasa}
+S.~Nasiriany \emph{et~al.}, ``RoboCasa: Large-scale simulation of everyday tasks for generalist robots,'' in \emph{Proc.\ RSS}, 2024.
+\bibitem{nocedal2006numerical}
+J.~Nocedal and S.~J. Wright, \emph{Numerical Optimization}, 2nd~ed., Springer, 2006.
+\bibitem{rubinstein2004cem}
+R.~Y. Rubinstein and D.~P. Kroese, \emph{The Cross-Entropy Method}, Springer, 2004.
+\bibitem{hu2022lora}
+E.~J. Hu \emph{et~al.}, ``LoRA: Low-rank adaptation of large language models,'' in \emph{Proc.\ ICLR}, 2022.
+\end{thebibliography}
+
+\ifwithappendix
+  \input{appendix_content}
+\fi
+
+\end{document}

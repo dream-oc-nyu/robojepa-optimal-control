@@ -1,0 +1,160 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.58in,top=0.54in,bottom=0.56in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{caption}
+
+\definecolor{accentblue}{HTML}{0F4D92}
+\definecolor{mutedgray}{HTML}{555555}
+\definecolor{softbg}{HTML}{F4F7FB}
+
+\hypersetup{colorlinks=true, linkcolor=accentblue, urlcolor=accentblue}
+\captionsetup{font=small, labelfont=bf, skip=3.5pt}
+\setlist[itemize]{leftmargin=1.2em, itemsep=1.8pt, topsep=1.5pt, parsep=0pt}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+
+\newcommand{\sectionbar}[1]{%
+  \vspace{4pt}%
+  {\large\bfseries\color{accentblue}#1}\par
+  \vspace{-3pt}\noindent\color{accentblue}\rule{\linewidth}{0.6pt}\color{black}\par\vspace{3pt}%
+}
+
+\begin{document}
+
+% ── Compact Header ───────────────────────────────────────────────────────────────────────────────────
+\begin{center}
+  {\LARGE\bfseries Ray-Extrapolated Gauss--Newton \& Latent Diagnostics\\[2pt] for RoboJEPA World-Model Planning}\\[3pt]
+  {\small\color{mutedgray} ROB-GY 6323 Team Technical Brief (Preliminary Results \& 2-Week Roadmap) \quad$\cdot$\quad Dec 3, 2026}
+\end{center}
+\vspace{-3pt}
+
+\noindent\fcolorbox{accentblue}{softbg}{%
+\begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule}
+\small
+\textbf{Core question.} Why did plain Gauss--Newton stall and autodiff shooting struggle relative to CEM in early team runs, and what shifts the compute--quality frontier?
+\textbf{Short answer.} Probing frozen RoboJEPA predictors ($22\text{M}\!\to\!1\text{B}$) identifies three mechanisms: (1)~steep latent curvature shrinks standard $\alpha\!=\!1$ GN steps to millimeters; (2)~autodiff pays a $5.3\times$ per-rollout backward tax, picks up small-scale noise, and can jump into OOD pockets at $\rho\!=\!0.3\text{ m}$; (3)~the wrist camera (View~1) contracts toward foreign goals on $H\!=\!5$ rollouts. Using \textbf{batched Ray-Extrapolated FD Gauss--Newton (\texttt{Ray-GN})} on $H\!=\!1$ Reach ($\rho\!=\!0.3\text{ m}$, $n\!=\!4$) cuts rollouts \textbf{1.9--2.3$\times$} vs.\ \texttt{CEM-128} and \textbf{29--31$\times$} vs.\ \texttt{CEM-Heavy} while cutting planning time \textbf{1.5--2.4$\times$} and \textbf{24--30$\times$} respectively, reaching $0.33\text{--}0.38\text{ cm}$ on 300M. On 300M \texttt{ObstacleReach} ($H\!=\!5$, $n\!=\!2$), \textbf{View-0} scoring improves \texttt{CEM-128} on $2/2$ seeds ($0.493\!\to\!0.556$ at zero extra cost), while \texttt{CEM$\to$GN (View~0)} achieves the highest mean ($0.585$; $1\text{--}1$ split).
+\end{minipage}}
+
+% ── Section 1: Latent-Space Geometry & Mechanism ─────────────────────────────────────────────────────
+\sectionbar{1. Latent-Space Geometry: Why Plain GN Stalled \& Where Autodiff Hits Limits}
+
+\begin{figure}[h!]
+  \centering
+  \includegraphics[width=0.98\linewidth]{figures/fig1_manifold_and_geometry.pdf}
+  \caption{\textbf{Manifold mechanism and cross-scale latent probes.} \textbf{(a)}~Illustrative geometry (1D/isotropic undamped L2 intuition $\|d_{\text{GN}}\|\!=\!\|r_k\|\cos\theta/\|J_k\|$): steep curvature shrinks $\alpha\!=\!1$ steps ($24.8\text{ cm}$ stall); evaluating $\Pi_{\mathcal{C}}(u_k+\alpha d_{\text{GN}})$ across $\alpha\in\{0.25,1,2,4,8,16\}$ (plus 3 deduplicated LM damping backups) in one batched forward pass jumps along $\mathcal{M}$. \textbf{(b)}~\texttt{Ray-GN (L1)} accepted ray steps ($H\!=\!1$, $n\!=\!4$, excl.\ stencil fallbacks): 78--85\% select $\alpha\!\ge\!4$ (3--7\% at $\alpha\!=\!1$; on L2, 34--44\% select $\alpha\!\ge\!4$ and 23--33\% select $\alpha\!=\!1$). \textbf{(c)}~Probe~A ($H\!=\!5$, $n\!=\!2$): 22M/300M autodiff at $u\!=\!0$ is strongly anti-aligned ($-0.75/-0.99$) while $2\text{--}3\text{ cm}$ FD flips positive ($+0.15$ to $+0.24$); 1B AD already aligns ($+0.49$, positive through $2\text{ cm}$ FD) while 100M stays negative. \textbf{(d)}~Probe~B ($r\!=\!5\text{ cm}, h\!=\!5$): View~1 contracts toward foreign goals ($-0.052$ at 300M, $-0.035$ at 1B, $-32\%$ vs.\ 300M); View~0 stays $\ge 0$.}
+  \label{fig:geometry}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Reconciling team observations.} Early plain GN hit both FP16 normal-equation overflow and $\alpha\!=\!1$ curvature stalling. Autodiff L-BFGS succeeds inside Mingyuan's $\rho\!=\!0.1\text{ m}$ clip ball ($0.944\text{--}0.950$ on Reach, $K\!=\!32$), but pays a $5.3\times$ backward-pass tax and blows up on wide $\rho\!=\!0.3\text{ m}$ starts (\texttt{L-BFGS} seed~3: $38.9\text{ cm}$; $H\!=\!1$ \texttt{CEM$\to$GN}: $14.1\text{ cm}$). \texttt{Ray-GN} starts at $u\!=\!0$ (on $H\!=\!1$; $u\!=\!0$ vs.\ warm-start on $H\!=\!5$), uses $2\text{ cm}$ central FD + FP32-prescaled IRLS-L1/L2 normal equations, and complements Mingyuan's $\rho\!=\!0.1\text{ m}$ bound (at $\rho\!=\!0.3\text{ m}$, \texttt{Ray-GN} still takes $>10\text{ cm}$ steps on $6\text{--}12/20$ steps).
+  \item \textbf{$H\!=\!1$ vs.\ $H\!=\!5$ and Probe~C scaling.} \texttt{Reach}/\texttt{ObjectReach} plan 1 step ($H\!=\!1$, 3D); \texttt{ObstacleReach} and \texttt{ObjectPush} plan 5-step curves ($H\!=\!5$, 15D). On $H\!=\!5$, View-1 contraction and a bimodal barrier trap local descent, motivating a 64-sample global proposal + 2-iter \texttt{Ray-GN} polish on View~0. Under short-horizon cooldown (\texttt{cooldown\_1b\_300k}), 1B's Probe~C detour margin flips negative ($-0.0055$ native; $0/2$ wins vs.\ $2/2$ on 300M), consistent with RoboJEPA Fig.~7 ($n\!=\!2$ StandMixer setups).
+\end{itemize}
+
+\clearpage
+
+% ── Section 2: H=1 and H=5 Experimental Results ──────────────────────────────────────────────────────
+\sectionbar{2. Experimental Results: $H=1$ Cross-Scale Precision \& $H=5$ Obstacle Avoidance}
+
+\begin{figure}[h!]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig2_h1_h5_results.pdf}
+  \caption{\textbf{Closed-loop performance on $H\!=\!1$ Reach and $H\!=\!5$ ObstacleReach (\texttt{PAPER=1}).} \textbf{(a)}~Final distance $d_T$ across 22M, 300M, and 1B ($\rho\!=\!0.3\text{ m}$, $n\!=\!4$; white dots = individual seeds; $^*$L-BFGS includes one $38.9\text{ cm}$ OOD blowup on seed~3). \texttt{Ray-GN} beats \texttt{CEM-128} at all three scales and beats \texttt{CEM-Heavy} precision on 22M and 300M. \textbf{(b)}~300M \texttt{ObstacleReach} ($H\!=\!5$, $n\!=\!2$): View-0 lifts \texttt{CEM-128} on $2/2$ seeds ($0.722/0.264\!\to\!0.763/0.349$), while \texttt{CEM$\to$GN (View~0)} wins the mean ($0.585$) via a $1\text{--}1$ split ($0.441$ seed~0, $0.730$ seed~1). \textbf{(c)}~Seed~1 trace (colors match (b)): both CEM baselines jam in the StandMixer ($32\text{--}36\text{ cm}$), whereas \texttt{CEM$\to$GN (View~0)} arcs over it to $13.3\text{ cm}$.}
+  \label{fig:results}
+\end{figure}
+
+\begin{table}[h!]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \caption{\textbf{Verified closed-loop benchmarks (\texttt{PAPER=1}, RTX~8000 uncompiled fp16).} Compute lists predictor rollouts and backward passes per episode ($\text{Eq. Fwd}=\text{rollouts}+2\times\text{bwd}$). \emph{In-Loop (s)} spans first-to-last planning call (includes intermediate env steps and ViT-G encoding; excludes initial reset and final step). Dispersion uses population SD ($\text{ddof}\!=\!0$); for $n\!=\!2$ ObstacleReach, per-seed final rewards (s0 / s1) are shown explicitly. Bold = best among non-stalled planners per block (by Eq.\ Fwd for compute).}
+  \label{tab:main}
+  \begin{tabular}{@{}llrrrrrrrrr@{}}
+    \toprule
+    Scale & Planner & Seeds & Roll. & Bwd & Eq.\ Fwd & Plan (s) & In-Loop (s) & $d_T$ (cm) $\downarrow$ & Final $r_T$ $\uparrow$ & NCR $\uparrow$ \\
+    \midrule
+    \multicolumn{11}{@{}l}{\textit{$H=1$ Reach (\texttt{PAPER=1}, $\rho=0.3\text{ m}$ ball, $n=4$ setups)}} \\
+    22M & CEM-128 & 0--3 & 640 & 0 & 640 & 15 & 36 & $2.08 \pm 1.10$ & $0.930 \pm 0.033$ & $0.747 \pm 0.073$ \\
+    22M & CEM-Heavy & 0--3 & 8,704 & 0 & 8,704 & 190 & 209 & $0.90 \pm 0.16$ & $0.969 \pm 0.007$ & $0.816 \pm 0.037$ \\
+    22M & \textbf{Ray-GN (L1, ours)} & 0--3 & \textbf{304} & 0 & \textbf{304} & \textbf{6} & \textbf{24} & $\mathbf{0.55 \pm 0.33}$ & $\mathbf{0.980 \pm 0.012}$ & $\mathbf{0.822 \pm 0.037}$ \\
+    \midrule
+    300M & Plain GN ($\alpha\!=\!1$, ablat.) & 0--3 & 215 & 0 & 215 & 23 & 43 & $24.79 \pm 2.06$ & $0.146 \pm 0.075$ & $0.090 \pm 0.044$ \\
+    300M & CEM-128 & 0--3 & 640 & 0 & 640 & 39 & 64 & $3.19 \pm 2.21$ & $0.890 \pm 0.077$ & $0.697 \pm 0.096$ \\
+    300M & Adam (grad, $K\!=\!4$) & 0--3 & 260 & 240 & 740 & 84 & 108 & $1.23 \pm 0.37$ & $0.958 \pm 0.012$ & $0.827 \pm 0.050$ \\
+    300M & L-BFGS (grad, $K\!=\!4$) & 0--3 & 238 & 218 & 674 & 77 & 99 & $10.52 \pm 16.40$ & $0.723 \pm 0.418$ & $0.668 \pm 0.251$ \\
+    300M & CEM-Heavy & 0--3 & 8,704 & 0 & 8,704 & 527 & 557 & $0.58 \pm 0.13$ & $0.980 \pm 0.006$ & $\mathbf{0.854 \pm 0.023}$ \\
+    300M & \textbf{Ray-GN (L1, ours)} & 0--3 & 278 & 0 & \textbf{278} & \textbf{22} & \textbf{41} & $0.38 \pm 0.13$ & $0.987 \pm 0.006$ & $0.838 \pm 0.023$ \\
+    300M & \textbf{Ray-GN (L2, ours)} & 0--3 & 308 & 0 & 308 & 24 & 45 & $\mathbf{0.33 \pm 0.16}$ & $\mathbf{0.988 \pm 0.006}$ & $0.838 \pm 0.052$ \\
+    \midrule
+    1B & CEM-128 & 0--3 & 640 & 0 & 640 & 76 & 102 & $4.49 \pm 1.26$ & $0.844 \pm 0.045$ & $0.733 \pm 0.015$ \\
+    1B & \textbf{Ray-GN (L1, ours)} & 0--3 & 332 & 0 & 332 & 52 & \textbf{70} & $2.26 \pm 1.37$ & $0.921 \pm 0.048$ & $\mathbf{0.761 \pm 0.029}$ \\
+    1B & \textbf{Ray-GN (L2, ours)} & 0--3 & \textbf{324} & 0 & \textbf{324} & \textbf{49} & 72 & $\mathbf{1.32 \pm 0.71}$ & $\mathbf{0.956 \pm 0.022}$ & $0.720 \pm 0.118$ \\
+    \midrule
+    \multicolumn{11}{@{}l}{\textit{$H=5$ ObstacleReach (\texttt{PAPER=1}, 18 steps, 15D plans, $n=2$ setups; paper scores by Final $r_T$, shown as mean (s0 / s1))}} \\
+    300M & CEM-128 (Dual) & 0, 1 & 2,304 & 0 & 2,304 & 750 & 948 & $24.42 \pm 11.79$ & $0.493\;(0.722/0.264)$ & $0.462 \pm 0.216$ \\
+    300M & Ray-GN (15D, Dual) & 0, 1 & \textbf{1,605} & 0 & \textbf{1,605} & \textbf{576} & \textbf{756} & $22.92 \pm 5.26$ & $0.519\;(0.611/0.428)$ & $0.435 \pm 0.023$ \\
+    300M & CEM-128 (View 0) & 0, 1 & 2,304 & 0 & 2,304 & 748 & 937 & $21.43 \pm 10.65$ & $0.556\;(0.763/0.349)$ & $\mathbf{0.466 \pm 0.192}$ \\
+    300M & \textbf{CEM$\to$GN (View 0)} & 0, 1 & 2,759 & 0 & 2,759 & 917 & 1,096 & $\mathbf{19.37 \pm 6.06}$ & $\mathbf{0.585}\;(0.441/0.730)$ & $0.324 \pm 0.095$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Honest scope \& negative controls.} (i)~Table~\ref{tab:main} has small denominators ($n\!=\!4$ Reach, $n\!=\!2$ ObstacleReach); on ObstacleReach, \texttt{CEM$\to$GN (View~0)} wins seed~1 decisively ($0.730$ vs.\ $0.349$) but regresses on seed~0 ($0.441$ vs.\ $0.763$), lowers NCR ($0.324$ vs.\ $0.466$), and costs $+23\%$ planning time, whereas \texttt{CEM-128 (View~0)} improves on $2/2$ seeds at zero extra cost. (ii)~At $\rho\!=\!0.3$, 1B degrades vs.\ 300M for both CEM and \texttt{Ray-GN}, matching Mingyuan's $\rho\!=\!0.1\text{ m}$ clip finding; our 20-setup Table-1 run (\texttt{Reach} + \texttt{ObjectReach}, $\rho\!\in\!\{0.1,0.3\}$) is executing now to settle variance. (iii)~Negative controls: View-0 alone drops $H\!=\!1$ Reach NCR ($0.838\!\to\!0.499$, monocular depth nullspace); \texttt{change\_norm} + heavy smoothness broke L1 calibration ($0.000$ on ObstacleReach); coarse-to-fine \texttt{H-GN} matched CEM on seed~0 in $212\text{ s}$ ($3.6\times$ faster than CEM's $752\text{ s}$; 2-seed mean $148\text{ s}$) but misfired its absolute threshold on seed~1 ($0.039$, $84\text{ s}$).
+
+\clearpage
+
+% ── Section 3: Tradeoff, Latency Attribution & 2-Week Roadmap ────────────────────────────────────────
+\sectionbar{3. Quality--Rollout--Latency Tradeoff \& 2-Week Roadmap}
+
+\begin{figure}[h!]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_tradeoff_and_latency.pdf}
+  \caption{\textbf{Compute--quality frontier and exact latency attribution ($H\!=\!1$ Reach).} \textbf{(a)}~Final reward vs.\ hardware-invariant equivalent forward passes ($\text{fwd}+2\!\times\!\text{bwd}$): \texttt{Ray-GN} reaches top precision at $\sim\!300$ rollouts, $18\text{--}170\times$ fewer than Table-1 1B Reach reference runs ($n\!=\!20$, open markers, radii labeled). \textbf{(b)}~Planning wall-time strictly on controlled RTX~8000 fp16 Reach runs ($n\!=\!4$, $\rho\!=\!0.3\text{ m}$; Table-1 ObjectReach timings come from different hardware and are omitted here): \texttt{Ray-GN} is faster and sharper across 22M, 300M, and 1B. \textbf{(c)}~In-loop episode wall-time decomposition: env + ViT-G encode takes $18\text{--}26\text{ s}$; small-batch FD adds only a $1.3\times$ per-rollout tax ($78\text{--}80$ vs.\ $61\text{ ms/roll}$ on 300M), vs.\ $5.3\times$ ($325\text{ ms/roll}$) for autodiff backward passes.}
+  \label{fig:tradeoff}
+\end{figure}
+
+\textbf{Where latency actually goes (and why scale + adaptation unlock further gains).}
+\begin{itemize}
+  \item \textbf{End-to-end vs.\ per-rollout efficiency ($H\!=\!1$).} On identical RTX~8000 hardware, \texttt{Ray-GN} is \emph{already} lower latency than every comparator ($6\text{ s}$ vs.\ $15\text{--}190\text{ s}$ on 22M; $22\text{--}24\text{ s}$ vs.\ $39\text{--}527\text{ s}$ on 300M; $49\text{--}52\text{ s}$ vs.\ $76\text{ s}$ CEM-128 on 1B). Its only overhead is a $1.3\times$ \emph{per-rollout} small-batch tax (6-point FD stencils + ray batches over 4--5 serial iterations in uncompiled \texttt{fp16}), while $45\%$ of 300M in-loop time ($18.3\text{ s}$) is fixed env + ViT-G encoding.
+  \item \textbf{$H\!=\!5$ rollout and latency budget.} Pure 15D \texttt{Ray-GN} is still faster than \texttt{CEM-128} ($576\text{ s}$ vs.\ $750\text{ s}$; $359$ vs.\ $326\text{ ms/roll}$). \texttt{CEM$\to$GN} ($2,759$ rollouts, $917\text{ s}$) splits its compute across the 64-sample proposal + anchors ($\approx 43\%$), 15D forward-FD stencils ($\approx 39\%$, shrinking on steps 14--17), and batched ray/damping trials ($\approx 18\%$).
+  \item \textbf{Latent-space mismatch vs.\ sampling.} Pretraining optimizes next-feature prediction, which tolerates wide random sampling (CEM) but leaves steep manifold curvature (requiring $\alpha\!=\!16$ ray jumps) and View-1 contraction that bottleneck local second-order planners.
+\end{itemize}
+
+\vspace{2pt}
+\begin{table}[h!]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \caption{\textbf{Two-week roadmap toward the final report.} Separates immediate statistical completion (today) from the two complementary levers---hardware/model scaling and lightweight predictor LoRA adaptation---feasible within two weeks.}
+  \label{tab:roadmap}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.33\linewidth}>{\raggedright\arraybackslash}p{0.17\linewidth}@{}}
+    \toprule
+    Track & Hypothesis / Motivation & Concrete Experiment & Window / Compute \\
+    \midrule
+    \textbf{1. Table-1 20-Setup Match} &
+    Eliminate small-seed variance; pair \texttt{Ray-GN} with Mingyuan's $\rho\!=\!0.1\text{ m}$ identifiable ball. &
+    20 canonical setups (\texttt{375..991}) on \texttt{Reach} \& \texttt{ObjectReach}, 300M \& 1B, $\rho\!\in\!\{0.1,0.3\}$ + paired Wilcoxon tests; 1B \texttt{ObstacleReach} \& 300M \texttt{ObjectPush}. &
+    \textbf{Running now} (HSRN RTX~8000; wraps today) \\
+    \midrule
+    \textbf{2. Compute \& Model Scaling} &
+    Compiled \texttt{bf16} + H200 tensor cores erase the $1.3\times$ small-batch FD tax and fuse 15D batches; 2B/4B predictors test whether scale restores $H\!=\!5$ detour preference. &
+    Update \texttt{scripts/run\_h200\_scaleup.sh} for $\rho\!=\!0.1$ and compiled \texttt{bf16}; benchmark throughput and run promoted \texttt{Ray-GN} and \texttt{CEM$\to$GN (V0)} on \texttt{wm-1b/2b/4b}. &
+    \textbf{Week 1} (Teammate H200; 1--2 passes) \\
+    \midrule
+    \textbf{3. Predictor LoRA Adaptation} &
+    Frozen latent manifolds favor sampling over local second-order descent (steep curvature + View-1 drift). Lightweight LoRA can straighten manifolds without full retraining. &
+    Freeze ViT-G; attach rank-16 LoRA to \texttt{wm-300m} attention layers trained on offline RoboCasa rollouts with \emph{Temporal Straightening} curvature loss + View-1 anti-contraction margin. Re-run Probe~A/B/C and 1--2 iter \texttt{Ray-GN} vs.\ CEM. &
+    \textbf{Week 1--2} (Single H200 / RTX~8000; $\sim$6--12 GPU-h) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\end{document}
