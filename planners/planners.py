@@ -1,11 +1,15 @@
 """Planners that stand in for mpc_utils.cem inside the official policy_client.py: same arguments, same return value
 (rewards, means, stds). run_client.py swaps the one named by PLANNER in; the official code stays untouched.
 
-So far the only planner is the official CEM (`cem`), the baseline. To add one, write a function with cem()'s
-signature, planner(world_model, wm_state, goal_features, **kw), that returns (rewards, means, stds) as cem() does,
-and add it to PLANNERS. `_problem` gives what a planner needs: `problem.features(X)` rolls plans X [N, R, 3] (the
-translation of each of R steps) through the predictor, and `problem.score.J(F)` is the cost cem() minimizes: the
-view-weighted mean l1 distance between the last predicted features and the goal features (lower is better).
+Planners (PLANNER=<name>, see PLANNERS):
+    cem      the official CEM, the baseline
+    mppi     MPPI: samples around the current plan, weighted by exp(-J / temperature)
+
+To add one, write a function with cem()'s signature, planner(world_model, wm_state, goal_features, **kw), that
+returns (rewards, means, stds) as cem() does, and add it to PLANNERS. `_problem` gives what a planner needs:
+`problem.features(X)` rolls plans X [N, R, 3] (the translation of each of R steps) through the predictor, and
+`problem.score.J(F)` is the cost cem() minimizes: the view-weighted mean l1 distance between the last predicted
+features and the goal features (lower is better).
 What every planner shares: `initial_x` (the start, from the client's previous plan), `project` (back inside the box
 below), `_result` (the plan -> cem()'s return value), `TRACE` (append (rollouts so far, J) after each iteration; it
 goes into the log), `_fp32` (run the planner under `with _fp32():`, see PLAN_FP32).
@@ -18,6 +22,8 @@ per step (projected), intersected with cem()'s maxnorm ball. Embodiments that pa
 
 Environment variables:
     PLANNER           the entry of PLANNERS to use (default cem; read by run_client.py)
+    MPPI_SAMPLES, MPPI_ITERS, MPPI_SIGMA, MPPI_DECAY, MPPI_TEMP
+                      MPPI (_mppi)
     PLAN_BOX          the per-coordinate box (default 0.05 * action_repeat; run_task.sh sets 0.3 for obstacle, push)
     PLAN_CHUNK        batch size of the rollouts made here (default 32)
     PLAN_FP32         1 (default): the planners run in fp32, the fp16 KV cache cast up; 0: under the caller's fp16
@@ -163,7 +169,36 @@ def _fp32():
     return torch.autocast("cuda", enabled=not _env("PLAN_FP32", 1))
 
 
-PLANNERS = {"cem": _cem}
+# ── MPPI: every sample weighted by exp(-J / temperature) ───────────────────────────────────────────
+
+
+def mppi(world_model, wm_state, goal_features, **kw):
+    with _fp32():
+        return _mppi(world_model, wm_state, goal_features, **kw)
+
+
+def _mppi(world_model, wm_state, goal_features, **kw):
+    """From the previous action, MPPI_ITERS iterations of: MPPI_SAMPLES perturbations
+    eps_i ~ N(0, sigma^2 I), weights softmax(-(J_i - J_min) / tau), a <- a + sum_i w_i eps_i, projected onto the
+    box; sigma multiplied by MPPI_DECAY after each. tau = MPPI_TEMP times the std of the batch's J, so that one
+    setting works whatever the scale of J. The samples are not projected: beyond the box the model sees them
+    clipped."""
+    problem = _problem(world_model, wm_state, goal_features, kw)
+    score = problem.score
+    x = initial_x(kw.get("prev_actions"), _horizon(kw), problem.box, problem.device)
+    M, K = _env("MPPI_SAMPLES", 64), _env("MPPI_ITERS", 15)
+    sigma, decay, temp = _env("MPPI_SIGMA", 0.1), _env("MPPI_DECAY", 0.7), _env("MPPI_TEMP", 0.1)
+    for _ in range(K):
+        E = torch.randn(M, *x.shape, device=x.device) * sigma
+        Js = score.J(problem.features(x[None] + E))
+        w = torch.softmax(-(Js - Js.min()) / (temp * Js.std().clamp_min(1e-12)), 0)
+        x = project((x + (w[:, None, None] * E).sum(0))[None], problem.box, problem.maxnorm)[0]
+        sigma *= decay
+        TRACE.append((ROLLOUTS, Js.min().item()))
+    return _result(problem, x)
+
+
+PLANNERS = {"cem": _cem, "mppi": mppi}
 
 
 # ── the wrapper run_client.py installs as mpc_utils.cem ───────────────────────────────────────────────
