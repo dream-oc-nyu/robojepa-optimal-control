@@ -215,7 +215,7 @@ def box_qp(H, g, lo, hi):
 
 def smoothed_jacobian(problem, x, r, sigma, samples):
     """dr/dx of the Gaussian-smoothed residual, [n, m]: the least-squares linear fit of r over x + sigma eps_i,
-    eps_i ~ N(0, I), i = 1..samples (the linearization of the trajectory bundle method).
+    eps_i ~ N(0, I), i = 1..samples.
     The points are not projected: beyond the box the model sees them clipped, and that flat region is part of what
     the smoothing averages over."""
     n = x.numel()
@@ -395,7 +395,7 @@ def _gradient_descent(world_model, wm_state, goal_features, **kw):
     return _result(problem, best_x)
 
 
-# ── CMA-ES (Hansen's tutorial, (mu/mu_w, lambda) with rank-one + rank-mu updates and step-size control) ──
+# ── CMA-ES, as in Hansen's tutorial ────────────────────────────────────────────────────────────────
 
 
 def cmaes(world_model, wm_state, goal_features, **kw):
