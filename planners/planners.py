@@ -3,6 +3,7 @@
 
 Planners (PLANNER=<name>, see PLANNERS):
     cem      the official CEM, the baseline
+    cmaes    CMA-ES
     gd       gradient descent on the central-difference gradient of J; with GD_SIGMA > 0 on the sampled gradient
              of the Gaussian-smoothed J (gd_gradient)
     gn       Gauss-Newton on the l2 residual; with GN_SIGMA > 0 its Jacobian comes from
@@ -26,6 +27,8 @@ per step (projected), intersected with cem()'s maxnorm ball. Embodiments that pa
 
 Environment variables:
     PLANNER           the entry of PLANNERS to use (default cem; read by run_client.py)
+    CMA_SAMPLES, CMA_ITERS, CMA_SIGMA
+                      CMA-ES (_cmaes)
     GD_LR, GD_ITERS, GD_EPS
                       gradient descent (_gradient_descent)
     GD_SIGMA, GD_SAMPLES, GD_SIGMA_DECAY
@@ -392,7 +395,64 @@ def _gradient_descent(world_model, wm_state, goal_features, **kw):
     return _result(problem, best_x)
 
 
-PLANNERS = {"cem": _cem, "gd": gradient_descent, "gn": gauss_newton, "mppi": mppi}
+# ── CMA-ES (Hansen's tutorial, (mu/mu_w, lambda) with rank-one + rank-mu updates and step-size control) ──
+
+
+def cmaes(world_model, wm_state, goal_features, **kw):
+    with _fp32():
+        return _cmaes(world_model, wm_state, goal_features, **kw)
+
+
+def _cmaes(world_model, wm_state, goal_features, **kw):
+    """From the previous action, CMA_ITERS generations of CMA_SAMPLES (lambda) samples of N(m, sigma^2 C), sigma
+    starting at CMA_SIGMA; the standard default weights and learning rates for dimension n (Hansen 2016, "The CMA
+    evolution strategy: a tutorial", table 1), in float64 on the planner's device. Samples are projected onto the
+    box before they are scored (the mean update uses the projected points). Returns the best point seen."""
+    problem = _problem(world_model, wm_state, goal_features, kw)
+    score = problem.score
+    x0 = initial_x(kw.get("prev_actions"), _horizon(kw), problem.box, problem.device)
+    shape, n, dev = x0.shape, x0.numel(), x0.device
+    lam, K, sigma = _env("CMA_SAMPLES", 32), _env("CMA_ITERS", 15), _env("CMA_SIGMA", 0.1)
+    mu = lam // 2
+    w = torch.log(torch.tensor(mu + 0.5, dtype=torch.float64)) - torch.log(torch.arange(1, mu + 1, dtype=torch.float64))
+    w = (w / w.sum()).to(dev)
+    mueff = 1 / (w**2).sum().item()
+    cc, cs = (4 + mueff / n) / (n + 4 + 2 * mueff / n), (mueff + 2) / (n + mueff + 5)
+    c1 = 2 / ((n + 1.3) ** 2 + mueff)
+    cmu = min(1 - c1, 2 * (mueff - 2 + 1 / mueff) / ((n + 2) ** 2 + mueff))
+    damps = 1 + 2 * max(0, (((mueff - 1) / (n + 1)) ** 0.5) - 1) + cs
+    chiN = n**0.5 * (1 - 1 / (4 * n) + 1 / (21 * n * n))
+    m = x0.flatten().double()
+    C, pc, ps = torch.eye(n, dtype=torch.float64, device=dev), torch.zeros(n, dtype=torch.float64, device=dev), \
+        torch.zeros(n, dtype=torch.float64, device=dev)
+    best_J, best_x = float("inf"), x0
+    for g in range(1, K + 1):
+        eigval, B = torch.linalg.eigh(C)
+        D = eigval.clamp_min(1e-20).sqrt()
+        Z = torch.randn(lam, n, dtype=torch.float64, device=dev)
+        Y = (Z * D) @ B.T  # ~ N(0, C)
+        X = project((m + sigma * Y).float().view(lam, *shape), problem.box, problem.maxnorm)
+        Js = score.J(problem.features(X))
+        order = torch.argsort(Js)
+        if Js[order[0]].item() < best_J:
+            best_J, best_x = Js[order[0]].item(), X[order[0]]
+        Xs = X.view(lam, n).double()[order[:mu]]
+        m_old, m = m, (w[:, None] * Xs).sum(0)
+        y_w = (m - m_old) / sigma
+        Cinvsqrt = B @ torch.diag(1 / D) @ B.T
+        ps = (1 - cs) * ps + (cs * (2 - cs) * mueff) ** 0.5 * (Cinvsqrt @ y_w)
+        hsig = float(ps.norm() / (1 - (1 - cs) ** (2 * g)) ** 0.5 / chiN < 1.4 + 2 / (n + 1))
+        pc = (1 - cc) * pc + hsig * (cc * (2 - cc) * mueff) ** 0.5 * y_w
+        Yk = (Xs - m_old) / sigma
+        C = ((1 - c1 - cmu) * C + c1 * (torch.outer(pc, pc) + (1 - hsig) * cc * (2 - cc) * C)
+             + cmu * (w[:, None, None] * Yk[:, :, None] * Yk[:, None, :]).sum(0))
+        C = (C + C.T) / 2
+        sigma *= float(torch.exp(torch.tensor((cs / damps) * (ps.norm().item() / chiN - 1))))
+        TRACE.append((ROLLOUTS, best_J))
+    return _result(problem, best_x)
+
+
+PLANNERS = {"cem": _cem, "cmaes": cmaes, "gd": gradient_descent, "gn": gauss_newton, "mppi": mppi}
 
 
 # ── the wrapper run_client.py installs as mpc_utils.cem ───────────────────────────────────────────────

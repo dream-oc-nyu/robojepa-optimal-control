@@ -45,6 +45,7 @@ for R in (1, 3):
     planners._problem = lambda *a, **k: stub  # noqa: E731
     cases = {
         "mppi": (planners._mppi, {"MPPI_SAMPLES": "64", "MPPI_ITERS": "15", "MPPI_SIGMA": "0.2"}),
+        "cmaes": (planners._cmaes, {"CMA_SAMPLES": "16", "CMA_ITERS": "40", "CMA_SIGMA": "0.05"}),
     }
     for name, (fn, env) in cases.items():
         old = {k: os.environ.get(k) for k in env}

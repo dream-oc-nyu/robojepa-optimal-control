@@ -108,7 +108,7 @@ export TASK_DIR=$TASKS  # planners.make_planner: which seed each planning call b
 VIEW_W=${VIEW_W:-0.5,0.5}  # the cost's weights of the left and the wrist camera
 { echo "seeds=$SEEDS task=$TASK paper=$PAPER steps=$TOTAL_STEPS scene=$SCENE env_flags=$TASK_FLAGS"
   echo "embodiment=$EMBODIMENT size=$SIZE step=$STEP rollout=$ROLLOUT cem=$CEM_ITERS/$STEP_CEM samples=$SAMPLES x $NUM_BATCHES cutoff=$CUTOFF"
-  env | grep -E '^(PLANNER|PLAN_[A-Z_]+|MPPI_[A-Z_]+|GN_[A-Z_]+|GD_[A-Z_]+)=' | sort
+  env | grep -E '^(PLANNER|PLAN_[A-Z_]+|MPPI_[A-Z_]+|GN_[A-Z_]+|GD_[A-Z_]+|CMA_[A-Z_]+)=' | sort
   echo "VIEW_W=$VIEW_W"; } >> "$RUN/config.txt"
 
 # as the official scripts: the reach tasks pass their scene seed and a placeholder inner task, ObjectReach its scene
