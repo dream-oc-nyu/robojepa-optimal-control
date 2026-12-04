@@ -3,6 +3,7 @@
 
 Planners (PLANNER=<name>, see PLANNERS):
     cem      the official CEM, the baseline
+    gd       gradient descent on the central-difference gradient of J
     gn       Gauss-Newton on the l2 residual (gn_solve)
     mppi     MPPI: samples around the current plan, weighted by exp(-J / temperature)
 
@@ -23,6 +24,8 @@ per step (projected), intersected with cem()'s maxnorm ball. Embodiments that pa
 
 Environment variables:
     PLANNER           the entry of PLANNERS to use (default cem; read by run_client.py)
+    GD_LR, GD_ITERS, GD_EPS
+                      gradient descent (_gradient_descent)
     GN_ITERS, GN_EPS, GN_LOSS (l2 | irls), GN_STARTS
                       Gauss-Newton (_gauss_newton, gn_solve)
     GN_STEP           clip (default): the unconstrained step, then projected; qp: the step minimized over the box
@@ -313,7 +316,44 @@ def _mppi(world_model, wm_state, goal_features, **kw):
     return _result(problem, x)
 
 
-PLANNERS = {"cem": _cem, "gn": gauss_newton, "mppi": mppi}
+# ── gradient descent on the central-difference gradient ────────────────────────────────────────────────
+
+
+def gd_gradient(problem, x, eps):
+    """(J(x), g) for gradient_descent, g shaped as x: J at x from one rollout, g by central differences at eps."""
+    score = problem.score
+    Fp, Fm = finite_difference_features(problem, x, eps)
+    return score.J(problem.features(x[None]))[0].item(), ((score.J(Fp) - score.J(Fm)) / (2 * eps)).view_as(x)
+
+
+def gradient_descent(world_model, wm_state, goal_features, **kw):
+    with _fp32():
+        return _gradient_descent(world_model, wm_state, goal_features, **kw)
+
+
+def _gradient_descent(world_model, wm_state, goal_features, **kw):
+    """From the previous action, GD_ITERS iterations of: the gradient g of J at x by central differences at GD_EPS
+    (2n rollouts, + 1 for J(x)), then one step x - lr g with lr = GD_LR, projected onto the box.
+    Returns the best point seen (its J is known: the next gradient's J(x))."""
+    problem = _problem(world_model, wm_state, goal_features, kw)
+    score = problem.score
+    x = initial_x(kw.get("prev_actions"), _horizon(kw), problem.box, problem.device)
+    lr, K, eps = _env("GD_LR", 0.3), _env("GD_ITERS", 10), _env("GD_EPS", 0.01)
+    best_J, best_x = float("inf"), x
+    for _ in range(K):
+        J0, g = gd_gradient(problem, x, eps)
+        if J0 < best_J:
+            best_J, best_x = J0, x
+        TRACE.append((ROLLOUTS, best_J))
+        x = project((x - lr * g)[None], problem.box, problem.maxnorm)[0]
+    J = score.J(problem.features(x[None]))[0].item()  # the last step, not yet scored
+    if J < best_J:
+        best_J, best_x = J, x
+    TRACE.append((ROLLOUTS, best_J))
+    return _result(problem, best_x)
+
+
+PLANNERS = {"cem": _cem, "gd": gradient_descent, "gn": gauss_newton, "mppi": mppi}
 
 
 # ── the wrapper run_client.py installs as mpc_utils.cem ───────────────────────────────────────────────
