@@ -27,13 +27,17 @@ if DETERMINISTIC:
 
 # On pre-Ampere GPUs (e.g. Turing sm_75 RTX 8000), FlashAttention is unavailable and memory-efficient SDPA
 # requires equal Q/KV head counts (enable_gqa=False). Expand KV heads for 1B+ GQA predictors bit-identically.
-if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8:
+# The same holds on any GPU for fp32 inputs (PLAN_FP32=1): FlashAttention takes fp16/bf16 only, and the official
+# attention() allows only Flash and memory-efficient kernels, so fp32 GQA would find no kernel at all.
+if torch.cuda.is_available():
     import torch.nn.functional as _F
+
+    _PRE_AMPERE = torch.cuda.get_device_capability()[0] < 8
 
     _orig_sdpa = _F.scaled_dot_product_attention
     if not getattr(_orig_sdpa, "_gqa_turing_patched", False):
         def _sdpa_turing_gqa(q, k, v, *args, enable_gqa=False, **kwargs):
-            if enable_gqa and q.shape[1] != k.shape[1]:
+            if enable_gqa and q.shape[1] != k.shape[1] and (_PRE_AMPERE or q.dtype == torch.float32):
                 groups = q.shape[1] // k.shape[1]
                 k = k.repeat_interleave(groups, dim=1)
                 v = v.repeat_interleave(groups, dim=1)
