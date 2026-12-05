@@ -55,6 +55,8 @@ tests/
 
 ## Setup
 
+Requirements: `ffmpeg` on the PATH (for the episode videos).
+
 1. Clone `facebookresearch/robo_jepa`, check out commit `f93106f` (`git checkout f93106f`: the task generation lives
    there, so another commit can turn the same setup seed into another start and goal), and set up its environment
    with its `scripts/setup_env.sh`
