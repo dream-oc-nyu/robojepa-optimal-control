@@ -1,0 +1,76 @@
+#!/bin/bash
+# Every task's setups as Slurm jobs, one shard (scripts/run.sh with SHARD=i/n) per job. See README, "Run the full
+# comparison".
+#
+#   ENV_SETUP=<file> bash scripts/submit_all.sh <size> <step> <preset> [preset ...]
+#
+# Options: TASKS, PER_JOB_<task>, SHARDS="3 7", DRY=1, CHECK=1 (done / missing). Cluster: SBATCH_ACCOUNT,
+# SBATCH_PARTITION, SBATCH_TIMELIMIT (default 04:00:00), SBATCH_GRES (default gpu:1), SBATCH_ARGS.
+set -e
+[ $# -ge 3 ] || { sed -n '2,8p' "$0"; exit 1; }
+SIZE=$1; STEP=$2; shift 2; PRESETS="$*"
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+TASKS=${TASKS:-reach objreach obstacle push}
+[ -n "${ENV_SETUP:-}" ] && [ -f "$ENV_SETUP" ] || { echo "set ENV_SETUP to your environment file (scripts/env_setup.example.sh)"; exit 1; }
+ENV_SETUP=$(cd "$(dirname "$ENV_SETUP")" && pwd)/$(basename "$ENV_SETUP")
+unset TAG PART SHARD
+
+per_job() {  # fits a 4 h job
+  local var=PER_JOB_$2
+  if [ -n "${!var:-}" ]; then echo "${!var}"; return; fi
+  if [ "$1" = cem1024 ]; then
+    case $2 in reach|objreach) echo 6 ;; *) echo 1 ;; esac
+  else
+    case $2 in reach) echo 40 ;; objreach) echo 20 ;; obstacle) echo 4 ;; push) echo 5 ;; esac
+  fi
+}
+setups() { grep -v '^\s*\(#\|$\)' "$HERE/setups/$1.txt" | awk '{print $2}'; }
+nshards() { local total; total=$(setups "$2" | wc -l); local per; per=$(per_job "$1" "$2"); echo $(( (total + per - 1) / per )); }
+shard_setups() { setups "$1" | awk -v i="$2" -v n="$3" '(NR - 1) % n == i - 1'; }  # as run.sh
+
+if [ "${CHECK:-0}" = 1 ]; then
+  source "$ENV_SETUP"
+  : "${OUT:?ENV_SETUP must export OUT}"
+  for preset in $PRESETS; do
+    for task in $TASKS; do
+      dirs=$(cd "$OUT/${task}_paper" 2>/dev/null && ls -d ${preset}_${SIZE}_shard*of* 2>/dev/null || true)
+      done_seeds=$(for d in $dirs; do ls "$OUT/${task}_paper/$d" | sed -n 's/^ep_ts\([0-9]*\)_0\.npz$/\1/p'; done | sort -u)
+      missing=$(comm -23 <(setups "$task" | sort -u) <(echo "$done_seeds" | grep . | sort -u) | sort -n)
+      total=$(setups "$task" | wc -l)
+      ndone=$(echo "$done_seeds" | grep -c . || true)
+      echo "$task $preset: $ndone of $total setups${missing:+, missing: $(echo $missing)}"
+      if [ -n "$missing" ]; then
+        n=$(nshards "$preset" "$task"); todo=""
+        for i in $(seq 1 "$n"); do
+          [ -z "$(comm -12 <(shard_setups "$task" "$i" "$n" | sort -u) <(echo "$missing" | sort -u))" ] || todo="$todo $i"
+        done
+        echo "  rerun: SHARDS=\"${todo# }\" TASKS=$task bash scripts/submit_all.sh $SIZE $STEP $preset"
+      fi
+      [ -z "$dirs" ] || echo "  pool:  METRIC=final python planners/summarize.py closed $OUT/${task}_paper $(echo $dirs | tr ' ' '+')"
+    done
+  done
+  exit 0
+fi
+
+export SBATCH_TIMELIMIT=${SBATCH_TIMELIMIT:-04:00:00} SBATCH_GRES=${SBATCH_GRES:-gpu:1}
+export ENV_SETUP RJ_ROOT=$HERE
+mkdir -p "$HERE/slurm_logs"
+for preset in $PRESETS; do
+  for task in $TASKS; do
+    n=$(nshards "$preset" "$task")
+    if [ "$preset" = cem1024 ] && { [ "$task" = obstacle ] || [ "$task" = push ]; }; then
+      echo "note: one $task episode of cem1024 takes several hours; raise SBATCH_TIMELIMIT where the cluster allows" >&2
+    fi
+    for i in ${SHARDS:-$(seq 1 "$n")}; do
+      [ "$i" -ge 1 ] && [ "$i" -le "$n" ] || { echo "shard $i: $task has shards 1-$n"; exit 1; }
+      name=rj_${task}_${preset}_${i}of${n}
+      cmd=(sbatch --job-name="$name" --output="$HERE/slurm_logs/%x_%j.log" ${SBATCH_ARGS:-}
+           "$HERE/scripts/slurm_job.sh" "$task" "$preset" "$SIZE" "$STEP")
+      if [ "${DRY:-0}" = 1 ]; then
+        echo "SHARD=$i/$n ${cmd[*]}"
+      else
+        SHARD=$i/$n "${cmd[@]}"
+      fi
+    done
+  done
+done

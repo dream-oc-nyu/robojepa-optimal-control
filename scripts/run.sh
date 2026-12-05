@@ -8,15 +8,23 @@
 # lines (default setups/<task>.txt). Always the paper's env settings (PAPER=1). Each (scene, object) group of setups
 # is one call of scripts/run_task.sh; all of them write to OUT/<task>_paper/<preset>_<size>/ (TAG overrides the name;
 # PART=a appends _a, for one list split over several jobs: pool them with summarize.py's "+").
+# SHARD=i/n: every n-th setup from the i-th, into <name>_shard<i>of<n>; i = 1 ... n cover the list once.
 # DRY=1 prints the run_task.sh calls instead of running them.
 set -e
 [ $# -ge 4 ] || { sed -n '2,12p' "$0"; exit 1; }
 TASK=$1; PRESET=$2; SIZE=$3; STEP=$4
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SETUPS=${5:-$HERE/setups/$TASK.txt}
+SHARD_I=1; SHARD_N=1
+if [ -n "${SHARD:-}" ]; then
+  [[ "$SHARD" =~ ^([0-9]+)/([0-9]+)$ ]] && SHARD_I=${BASH_REMATCH[1]} SHARD_N=${BASH_REMATCH[2]} \
+    && [ "$SHARD_I" -ge 1 ] && [ "$SHARD_I" -le "$SHARD_N" ] || { echo "SHARD must be i/n with 1 <= i <= n"; exit 1; }
+fi
 source "$HERE/scripts/presets.sh"
 preset "$PRESET" "$TASK"
-export TASK PAPER=1 TAG=${TAG:-${PRESET}_${SIZE}${PART:+_$PART}}
+TAG=${TAG:-${PRESET}_${SIZE}${PART:+_$PART}}
+[ -z "${SHARD:-}" ] || TAG=${TAG}_shard${SHARD_I}of${SHARD_N}
+export TASK PAPER=1 TAG
 export FAST_SERVER_WAIT=${FAST_SERVER_WAIT:-1}  # start as soon as the env server answers, not after 45 s
 
 # the groups in file order: "scene object" -> its seeds. A group that fails is reported and the rest still run.
@@ -28,6 +36,7 @@ while IFS='|' read -r KEY SEEDS; do
   else
     SCENE=$SCENE OBJECT=$OBJECT bash "$HERE/scripts/run_task.sh" "$SIZE" "$STEP" $SEEDS || FAILED="$FAILED$SEEDS"
   fi
-done < <(grep -v '^\s*\(#\|$\)' "$SETUPS" | awk '{k = $1 " " $3; if (!(k in s)) o[n++] = k; s[k] = s[k] " " $2}
+done < <(grep -v '^\s*\(#\|$\)' "$SETUPS" | awk -v i="$SHARD_I" -v n="$SHARD_N" '(NR - 1) % n == i - 1' \
+  | awk '{k = $1 " " $3; if (!(k in s)) o[n++] = k; s[k] = s[k] " " $2}
   END {for (i = 0; i < n; i++) print o[i] "|" s[o[i]]}')
 [ -z "$FAILED" ] || { echo "failed setups:$FAILED"; exit 1; }

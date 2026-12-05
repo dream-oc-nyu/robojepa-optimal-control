@@ -75,7 +75,7 @@ srun --account=torch_pr_564_tandon_advanced --partition=h200_tandon,h200_public,
 nvidia-smi -L
 TASK=reach PLANNER=cem SAMPLES=32 NUM_BATCHES=1 bash scripts/run_task.sh 300m 300k 0
 TASK=reach PLANNER=adam bash scripts/run_task.sh 300m 300k 0     # the gradient planner (or PLANNER=lbfgs)
-METRIC=final python planners/summarize.py closed $OUT/reach
+METRIC=final python planners/summarize.py closed $OUT/reach_paper
 ```
 
 ### Batch job
@@ -109,10 +109,11 @@ bash scripts/run_task.sh "$@"
 ```
 
 Rerunning a setup under the same tag appends to `plan_log.jsonl` and overwrites the episode file. `summarize.py`
-counts only the last run of each setup, but you can also delete the folder first (`rm -rf $OUT/<task>/<tag>`).
+counts only the last run of each setup, but you can also delete the folder first (`rm -rf $OUT/<task>_paper/<tag>`).
 
 With the default CEM (1024 samples) a setup takes about 30 min, so set `--time` to fit the number of setups, or split
-them across several jobs. Runs of the same setup give identical episodes, so the outputs can be combined.
+them across several jobs (or use `scripts/run.sh` with `SHARD=i/n`, README). Different setups are independent
+episodes, so the outputs of several jobs can be combined (`+` in `summarize.py`).
 Then: `METRIC=final python planners/summarize.py closed $OUT/<task>`.
 
 Useful commands: `squeue -u $USER`, `scancel <jobid>`, `tail -f robojepa_<jobid>.log`, and
@@ -135,7 +136,7 @@ TASK=reach PLANNER=lbfgs bash scripts/run_task.sh 300m 300k 0
 python - <<'EOF'
 import json, os
 for tag in ("adam_k8_it20", "lbfgs_k8_it10"):
-    for line in open(os.path.expandvars(f"$OUT/reach/{tag}/plan_log.jsonl")):
+    for line in open(os.path.expandvars(f"$OUT/reach_paper/{tag}/plan_log.jsonl")):
         r = json.loads(line)
         print(tag, r["global_step"], f"J {r['J_warm']:.4f} -> {r['J_best']:.4f}", "nonfinite", r["nonfinite"],
               f"{r['seconds']:.1f}s", f"peak {r['gpu_mem_peak_gb']:.1f} GB")
@@ -185,7 +186,7 @@ land in the same folder as the default run's.
 ### Compare against CEM
 
 ```bash
-METRIC=final python planners/summarize.py closed $OUT/reach cem_16x64_15-10 adam_k8_it20 lbfgs_k8_it10
+METRIC=final python planners/summarize.py closed $OUT/reach_paper cem_16x64_15-10 adam_k8_it20 lbfgs_k8_it10
 ```
 
 This gives one row per planner: rollouts, backward passes (each costs about two forward ones), planning and episode
