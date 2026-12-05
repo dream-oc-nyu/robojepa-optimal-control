@@ -1,26 +1,30 @@
-"""Scalable 3H-dimensional second-order and hybrid planners for RoboJEPA latent-space MPC.
+"""Ray-GN and the planners built on it: finite-difference Gauss-Newton with a sweep of step lengths, and hybrids with
+a sampled proposal. Each planner is plan(problem, x0) -> (x, sims), see core.py.
 
 All planners here optimize translation plans U in R^{R x 3} (n = 3R variables, working identically
-for R = 1 (3D) and R = 5 (15D) without active-set enumeration) over a convex per-step domain C:
+for R = 1 (3D) and R = 5 (15D) without active-set enumeration) over the convex per-step domain C
+of the call (core.action_domain):
 
-    C = [-b, b]^3 per step                 (box; embodiment 2 or PLAN_BOX > 0)
-    C = {v in R^3 : ||v||_2 <= r_max}      (L2 ball; embodiment 3 or PLAN_IGNORE_BOX=1)
+    C = [-b, b]^3 per step                 (box; the clipped embodiment 2, or PLAN_BOX = b > 0)
+    C = {v in R^3 : ||v||_2 <= r_max}      (L2 ball; the unclipped embodiment 3, or PLAN_BOX=0)
 
 Every planner selects and accepts plans strictly under the native RoboJEPA view-weighted L1 cost
 
     J(U) = sum_{v=1}^V (w_v / D_v) sum_{k=1}^{D_v} |F_{v,k}(U) - G_{v,k}|.
 
-Planners built by build_planners(host):
+Planners:
     gn_fd      Finite-difference damped Gauss-Newton / Levenberg-Marquardt (IRLS L1 or L2).
     cem_gn     Coarse in-domain proposal (with optional mini-CEM rounds) + diverse top-M GN refinement.
-    cem_lbfgs  Coarse in-domain proposal -> top-K elites refined by L-BFGS shooting.
+    cem_lbfgs  Coarse in-domain proposal -> top-K elites refined by L-BFGS shooting (shooting.py).
     cem_box    Scale-calibrated, budget-matched CEM respecting the per-step box or L2 ball domain.
+    h_gn       Coarse-to-fine switch between a sampled proposal and Gauss-Newton.
 
-Environment variables (read when invoked via planners.PLANNERS):
+Environment variables:
     PLAN_LOSS            l1 (default for gn_fd/cem_gn) or l2 (default for cem_lbfgs)
     PLAN_FD_MODE         central (2*3H rollouts/iter, default) or forward (3H rollouts/iter)
     PLAN_FD_STEP         finite-difference half-width in meters (default 0.02)
     PLAN_GN_ITERS        max GN linearizations (gn_fd: 6 for H=1 / 4 for H=5; cem_gn: 4 / 3)
+    PLAN_GN_ALPHAS       the step lengths swept along each GN step (default 0.25,1,2,4,8,16)
     PLAN_MAX_ROLLOUTS    hard rollout cap per planning call (default 250 for gn_fd/cem_gn)
     PLAN_GN_LAMBDA_REL   initial LM damping relative to mean(diag(H_GN)) (default 1e-3)
     PLAN_STEP_TOL        minimum trial step norm in meters (default 5e-4 = 0.5 mm)
@@ -28,9 +32,12 @@ Environment variables (read when invoked via planners.PLANNERS):
     PLAN_PROPOSAL_ITERS  proposal rounds; 1 = one-shot, >=2 = mini-CEM with top-8 elites (default 1)
     PLAN_TOP_M           number of diverse elites refined by GN in cem_gn (default 1)
     PLAN_K               elites passed to L-BFGS in cem_lbfgs (default 4)
-    PLAN_BOX             override per-axis box half-width; >0 enables box, 0 forces L2 ball
-    PLAN_IGNORE_BOX      1: ignore embodiment-2 box and use L2 ball maxnorm (default 0)
-    PLAN_FACE_EXTEND     >0: extend executed coordinates within 2 mm of +-box to +-value (default 0)
+    PLAN_CEM_ITERS, PLAN_CEM_SAMPLES, PLAN_CEM_ELITES
+                         cem_box (default the client's cem_steps, samples x num_batches, cutoff)
+    PLAN_COST_MODE, PLAN_REG_U, PLAN_REG_SMOOTH, PLAN_REG_CURV
+                         the shaped cost the planners descend (ShapedObjective; default native J, no penalties)
+    PLAN_H_TAU, PLAN_H_REL, PLAN_H_MIN_COARSE, PLAN_COARSE_R, PLAN_COARSE_VW, PLAN_FINE_R, PLAN_FINE_ITERS, ...
+                         h_gn (see plan_h_gn)
 """
 
 from __future__ import annotations
@@ -40,68 +47,18 @@ from dataclasses import dataclass, field
 import math
 import os
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
+if __package__:
+    from . import core, shooting
+else:
+    import core
+    import shooting
 
-# ── Action domain geometry ─────────────────────────────────────────────────────────────────────────────
-
-
-@dataclass(frozen=True)
-class ActionDomain:
-    """Convex per-step translation constraint set C subseteq R^{R x 3}.
-
-    - kind == "box":  each step satisfies ||u_h||_inf <= radius  (i.e. [-radius, radius]^3).
-    - kind == "ball": each step satisfies ||u_h||_2   <= radius  (per-step L2 ball).
-    """
-
-    kind: str
-    radius: float
-    box: float = 0.0
-    maxnorm: float = 0.3
-    embodiment_id: Optional[int] = None
-
-    def __post_init__(self) -> None:
-        if self.kind not in ("box", "ball"):
-            raise ValueError(f"Unknown domain kind: {self.kind!r} (expected 'box' or 'ball')")
-        if not (math.isfinite(self.radius) and self.radius > 0.0):
-            raise ValueError(f"Domain radius must be positive and finite, got {self.radius}")
-
-    @property
-    def is_box(self) -> bool:
-        return self.kind == "box"
-
-    def label(self) -> str:
-        return f"{self.kind}({self.radius:g})"
-
-    def project_torch(self, X: torch.Tensor) -> torch.Tensor:
-        """Exact Euclidean projection of X [..., 3] onto C."""
-        if self.is_box:
-            return X.clamp(-self.radius, self.radius)
-        norms = X.norm(dim=-1, keepdim=True)
-        scale = self.radius / norms.clamp(min=self.radius)
-        return X * scale
-
-    def project_numpy(self, X: np.ndarray) -> np.ndarray:
-        """Exact Euclidean projection of X [..., 3] or flat [3R] onto C."""
-        flat = X.ndim == 1
-        arr = X.reshape(-1, 3) if flat else X
-        if self.is_box:
-            out = np.clip(arr, -self.radius, self.radius)
-        else:
-            norms = np.linalg.norm(arr, axis=-1, keepdims=True)
-            scale = np.where(norms > self.radius, self.radius / np.maximum(norms, 1e-30), 1.0)
-            out = arr * scale
-        return out.reshape(-1) if flat else out
-
-    def contains_numpy(self, X: np.ndarray, tol: float = 1e-9) -> bool:
-        """Return True iff every 3D step of X lies inside C within tol."""
-        arr = X.reshape(-1, 3)
-        if self.is_box:
-            return bool(np.all(np.abs(arr) <= self.radius + tol))
-        return bool(np.all(np.linalg.norm(arr, axis=-1) <= self.radius + tol))
+ActionDomain = core.ActionDomain
 
 
 # ── Configurations and results ─────────────────────────────────────────────────────────────────────────
@@ -125,7 +82,6 @@ class GNConfig:
     qp_max_iters: int = 80
     qp_tol: float = 1e-10
     max_reject_retries: int = 2
-    fp32: bool = False
 
     def __post_init__(self) -> None:
         if self.loss not in ("l1", "l2"):
@@ -152,7 +108,6 @@ class ProposalConfig:
     top_m: int = 1
     init_std: float = 0.3
     diverse_min_dist: float = 1e-3
-    fp32: bool = False
 
     def __post_init__(self) -> None:
         if self.proposal_n < 1 or self.proposal_iters < 1 or self.proposal_elites < 1 or self.top_m < 1:
@@ -171,7 +126,6 @@ class CEMBoxConfig:
     momentum_std: float = 0.7
     std_floor: float = 1e-4
     max_rollouts: Optional[int] = None
-    fp32: bool = False
 
     def __post_init__(self) -> None:
         if self.cem_iters < 1 or self.pop_size < 1 or self.elites < 1:
@@ -223,10 +177,6 @@ class CEMBoxResult:
 
 
 # ── Mathematical primitives ────────────────────────────────────────────────────────────────────────────
-
-
-def _precision_ctx(fp32: bool):
-    return torch.autocast("cuda", enabled=False) if fp32 else contextlib.nullcontext()
 
 
 def build_fd_stencil(
@@ -724,14 +674,13 @@ class ShapedObjective:
 def _eval_batch(
     problem,
     X_cpu: torch.Tensor,
-    fp32: bool,
     obj: Optional[ShapedObjective] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Evaluate a batch X_cpu [N, R, 3] with no_grad; returns (F_opt [N, V, D], J_opt [N] CPU float32)."""
     X_dev = X_cpu.to(device=problem.device, dtype=torch.float32)
     R = int(X_cpu.shape[1])
     need_every = obj is not None and obj.reg_curv > 0.0 and R >= 2
-    with torch.no_grad(), _precision_ctx(fp32):
+    with torch.no_grad():  # the precision is the call's (core.fp32)
         if obj is None:
             F = problem.features(X_dev)
             J = problem.score.J(F).detach().float().cpu()
@@ -808,7 +757,7 @@ def gn_fd_optimize(
                 init_batch.append(u_warm)
                 has_distinct_warm = True
         X_init = torch.stack(init_batch, dim=0)
-        F_init, J_init = _eval_batch(problem, X_init, cfg.fp32, obj=obj)
+        F_init, J_init = _eval_batch(problem, X_init, obj=obj)
         rollouts_used += len(X_init)
 
         # Pick strictly lower-J start (finite-safe)
@@ -856,7 +805,7 @@ def gn_fd_optimize(
                 break
 
             X_stencil, denoms = build_fd_stencil(u_cur, domain, cfg.fd_step, cfg.fd_mode)
-            F_stencil, J_stencil = _eval_batch(problem, X_stencil, cfg.fp32, obj=obj)
+            F_stencil, J_stencil = _eval_batch(problem, X_stencil, obj=obj)
             rollouts_used += len(X_stencil)
             gn_iters += 1
 
@@ -968,7 +917,7 @@ def gn_fd_optimize(
 
         # 3. ONE batched rollout across all trial candidates; select strictly by J
         X_cand = torch.stack(cand_list, dim=0)
-        F_cand, J_cand = _eval_batch(problem, X_cand, cfg.fp32, obj=obj)
+        F_cand, J_cand = _eval_batch(problem, X_cand, obj=obj)
         rollouts_used += len(X_cand)
 
         J_c_clean = torch.where(torch.isfinite(J_cand), J_cand, torch.full_like(J_cand, math.inf))
@@ -1096,7 +1045,7 @@ def coarse_proposal(
     else:
         X_round0 = torch.stack(anchors, dim=0)
 
-    F_r0, J_r0 = _eval_batch(problem, X_round0, cfg.fp32, obj=obj)
+    F_r0, J_r0 = _eval_batch(problem, X_round0, obj=obj)
     rollouts_used += len(X_round0)
     J_r0_clean = torch.where(torch.isfinite(J_r0), J_r0, torch.full_like(J_r0, math.inf))
     J_warm = float(J_r0_clean[1].item()) if has_distinct_warm else float(J_r0_clean[0].item())
@@ -1124,7 +1073,7 @@ def coarse_proposal(
         mu = fit_X.mean(dim=0)
         sigma = fit_X.std(dim=0, unbiased=False).clamp_min(1e-3) if k_fit > 1 else torch.full_like(mu, 0.25 * domain.radius)
         X_new = domain.project_torch(mu.unsqueeze(0) + sigma.unsqueeze(0) * torch.randn(n_next, R, 3))
-        F_new, J_new = _eval_batch(problem, X_new, cfg.fp32, obj=obj)
+        F_new, J_new = _eval_batch(problem, X_new, obj=obj)
         rollouts_used += len(X_new)
         J_new_clean = torch.where(torch.isfinite(J_new), J_new, torch.full_like(J_new, math.inf))
 
@@ -1187,7 +1136,7 @@ def cem_box_optimize(
             # Include exact warm-start mean as candidate 0 so J_warm is measured without extra rollouts
             X_pop[0] = mu
 
-        F_pop, J_pop = _eval_batch(problem, X_pop, cfg.fp32, obj=obj)
+        F_pop, J_pop = _eval_batch(problem, X_pop, obj=obj)
         rollouts_used += len(X_pop)
         J_clean = torch.where(torch.isfinite(J_pop), J_pop, torch.full_like(J_pop, math.inf))
         if it == 0:
@@ -1231,532 +1180,390 @@ def cem_box_optimize(
     )
 
 
-# ── Host integration (planners.py contract) ────────────────────────────────────────────────────────────
+# ── The planners ───────────────────────────────────────────────────────────────────────────────────────
 
 
-def _extract_warm(kw: dict, R: int) -> Optional[torch.Tensor]:
-    prev = kw.get("prev_actions")
-    if prev is None or len(prev) == 0:
-        return None
-    warm = torch.zeros(R, 3, dtype=torch.float32)
-    n = min(len(prev), R)
-    warm[:n] = prev[:n, :3].detach().float().cpu()
-    return warm
+def _gn_config(default_iters: int) -> GNConfig:
+    alphas_env = os.environ.get("PLAN_GN_ALPHAS", "").strip()
+    if alphas_env:
+        step_alphas = tuple(float(tok) for tok in alphas_env.split(",") if tok.strip())
+    else:
+        step_alphas = (0.25, 1.0, 2.0, 4.0, 8.0, 16.0)
+    return GNConfig(
+        loss=os.environ.get("PLAN_LOSS", "l1"),
+        fd_mode=os.environ.get("PLAN_FD_MODE", "central"),
+        fd_step=core.env("PLAN_FD_STEP", 0.02),
+        max_iters=core.env("PLAN_GN_ITERS", default_iters),
+        max_rollouts=core.env("PLAN_MAX_ROLLOUTS", 250),
+        lambda_init_rel=core.env("PLAN_GN_LAMBDA_REL", 1e-3),
+        step_alphas=step_alphas,
+        step_tol_m=core.env("PLAN_STEP_TOL", 5e-4),
+    )
 
 
-def _check_contract(goal_features, kw: dict, mpc_utils) -> None:
-    if isinstance(goal_features, dict):
-        raise NotImplementedError("these planners score the final goal only, not sub-goal dicts")
-    if mpc_utils is not None and kw.get("objective", mpc_utils.l1) is not mpc_utils.l1:
-        raise NotImplementedError("these planners optimize/report J, the l1 objective (--objective l1)")
+def _proposal_config(domain: ActionDomain, kw: dict, default_top_m: int = 1) -> ProposalConfig:
+    raw_std = float(kw.get("robot_init_std", 0.3))
+    default_std = min(raw_std, 0.7 * domain.radius)
+    return ProposalConfig(
+        proposal_n=core.env("PLAN_PROPOSAL_N", 64),
+        proposal_iters=core.env("PLAN_PROPOSAL_ITERS", 1),
+        proposal_elites=core.env("PLAN_PROPOSAL_ELITES", 8),
+        top_m=core.env("PLAN_TOP_M", default_top_m),
+        init_std=core.env("PLAN_INIT_STD", default_std),
+    )
 
 
-def _finalize_plan_tensor(
-    host,
-    X_best: torch.Tensor,
-    R: int,
-    domain: ActionDomain,
-) -> Tuple[torch.Tensor, dict]:
-    """Pack [R, 3] translation plan into [R, 7] and apply optional PLAN_FACE_EXTEND on output only."""
-    X_exec, ext_meta = host.apply_face_extend(X_best, domain)
-    plan = torch.zeros(R, 7, dtype=torch.float32)
-    plan[:, :3] = X_exec
-    return plan, ext_meta
+def _build_shaped_objective(
+    problem,
+    cost_mode: Optional[str] = None,
+    reg_u: Optional[float] = None,
+    reg_smooth: Optional[float] = None,
+    reg_curv: Optional[float] = None,
+    view_weights: Optional[Sequence[float]] = None,
+) -> Tuple[Optional[ShapedObjective], dict]:
+    cm = os.environ.get("PLAN_COST_MODE", "native").strip().lower() if cost_mode is None else cost_mode
+    ru = core.env("PLAN_REG_U", 0.0) if reg_u is None else float(reg_u)
+    rs = core.env("PLAN_REG_SMOOTH", 0.0) if reg_smooth is None else float(reg_smooth)
+    rc = core.env("PLAN_REG_CURV", 0.0) if reg_curv is None else float(reg_curv)
+    if cm == "native" and ru <= 0.0 and rs <= 0.0 and rc <= 0.0 and view_weights is None:
+        return None, {}
+    z0_raw = core.extract_obs_features(problem.wm_state, problem.device)
+    w_t = (
+        torch.tensor(list(view_weights), dtype=torch.float32, device=problem.device)
+        if view_weights is not None
+        else problem.score.w
+    )
+    embed_dim = int(getattr(problem.score, "embed_dim", 1))
+    obj = ShapedObjective(
+        goal_raw=problem.score.goal,
+        view_weights=w_t,
+        embed_dim=embed_dim,
+        z0_raw=z0_raw,
+        cost_mode=cm,
+        reg_u=ru,
+        reg_smooth=rs,
+        reg_curv=rc,
+    )
+    meta = dict(cost_mode=cm, reg_u=ru, reg_smooth=rs, reg_curv=rc)
+    return obj, meta
 
 
-def build_planners(host) -> Dict[str, Callable]:
-    """Build `gn_fd`, `cem_gn`, `cem_lbfgs`, and `cem_box` bound to the host `planners` module."""
-
-    def _gn_config(R: int, default_iters: int) -> GNConfig:
-        loss = os.environ.get("PLAN_LOSS", "l1")
-        fd_mode = os.environ.get("PLAN_FD_MODE", "central")
-        alphas_env = os.environ.get("PLAN_GN_ALPHAS", "").strip()
-        if alphas_env:
-            step_alphas = tuple(float(tok) for tok in alphas_env.split(",") if tok.strip())
-        else:
-            step_alphas = (0.25, 1.0, 2.0, 4.0, 8.0, 16.0)
-        return GNConfig(
-            loss=loss,
-            fd_mode=fd_mode,
-            fd_step=host._env("PLAN_FD_STEP", 0.02),
-            max_iters=host._env("PLAN_GN_ITERS", default_iters),
-            max_rollouts=host._env("PLAN_MAX_ROLLOUTS", 250),
-            lambda_init_rel=host._env("PLAN_GN_LAMBDA_REL", 1e-3),
-            step_alphas=step_alphas,
-            step_tol_m=host._env("PLAN_STEP_TOL", 5e-4),
-            fp32=bool(host._env("PLAN_FP32", 0)),
+def _refine_elites(problem, R, domain, prop, selected, gn_cfg, max_rollouts, t0, obj):
+    """GN from each selected proposal elite, the rollouts left shared among them; returns the best (X, J, sims), the
+    totals of GN iterations and accepted steps, the step lengths taken and the trace."""
+    best_X, best_J, best_S = prop.elite_X[0], float(prop.elite_J[0].item()), prop.elite_S[0]
+    total_gn_iters, total_accepted = 0, 0
+    combined_alphas: List[float] = []
+    combined_trace = list(prop.trace)
+    rollouts_so_far = prop.rollouts_used
+    for m_idx, e_idx in enumerate(selected):
+        remaining = max_rollouts - rollouts_so_far
+        if remaining <= 0:
+            break
+        share = max(1, remaining // max(1, len(selected) - m_idx))
+        sub_cfg = GNConfig(**{**gn_cfg.__dict__, "max_rollouts": share})
+        init_state = (
+            prop.elite_X[e_idx], prop.elite_F[e_idx : e_idx + 1],
+            float(prop.elite_J[e_idx].item()), prop.elite_S[e_idx],
         )
-
-    def _proposal_config(domain: ActionDomain, kw: dict, default_top_m: int = 1) -> ProposalConfig:
-        raw_std = float(kw.get("robot_init_std", 0.3))
-        default_std = min(raw_std, 0.7 * domain.radius)
-        return ProposalConfig(
-            proposal_n=host._env("PLAN_PROPOSAL_N", 64),
-            proposal_iters=host._env("PLAN_PROPOSAL_ITERS", 1),
-            proposal_elites=host._env("PLAN_PROPOSAL_ELITES", 8),
-            top_m=host._env("PLAN_TOP_M", default_top_m),
-            init_std=host._env("PLAN_INIT_STD", default_std),
-            fp32=bool(host._env("PLAN_FP32", 0)),
-        )
-
-    def _build_shaped_objective(
-        problem,
-        wm_state,
-        cost_mode: Optional[str] = None,
-        reg_u: Optional[float] = None,
-        reg_smooth: Optional[float] = None,
-        reg_curv: Optional[float] = None,
-        view_weights: Optional[Sequence[float]] = None,
-    ) -> Tuple[Optional[ShapedObjective], dict]:
-        cm = os.environ.get("PLAN_COST_MODE", "native").strip().lower() if cost_mode is None else cost_mode
-        ru = host._env("PLAN_REG_U", 0.0) if reg_u is None else float(reg_u)
-        rs = host._env("PLAN_REG_SMOOTH", 0.0) if reg_smooth is None else float(reg_smooth)
-        rc = host._env("PLAN_REG_CURV", 0.0) if reg_curv is None else float(reg_curv)
-        if cm == "native" and ru <= 0.0 and rs <= 0.0 and rc <= 0.0 and view_weights is None:
-            return None, {}
-        z0_raw = host.extract_obs_features(wm_state, problem.device) if hasattr(host, "extract_obs_features") else None
-        w_t = (
-            torch.tensor(list(view_weights), dtype=torch.float32, device=problem.device)
-            if view_weights is not None
-            else problem.score.w
-        )
-        embed_dim = int(getattr(problem.score, "embed_dim", 1))
-        obj = ShapedObjective(
-            goal_raw=problem.score.goal,
-            view_weights=w_t,
-            embed_dim=embed_dim,
-            z0_raw=z0_raw,
-            cost_mode=cm,
-            reg_u=ru,
-            reg_smooth=rs,
-            reg_curv=rc,
-        )
-        meta = dict(cost_mode=cm, reg_u=ru, reg_smooth=rs, reg_curv=rc)
-        return obj, meta
-
-    def gn_fd(world_model, wm_state, goal_features, **kw):
-        _check_contract(goal_features, kw, host.mpc_utils)
-        problem = host._problem(world_model, wm_state, goal_features, kw)
-        R = host._horizon(kw)
-        domain = host.resolve_domain(world_model, wm_state, kw)
-        cfg = _gn_config(R, default_iters=6 if R == 1 else 4)
-        warm = _extract_warm(kw, R)
-        obj, obj_meta = _build_shaped_objective(problem, wm_state)
-
         res = gn_fd_optimize(
-            problem, R, domain, cfg, warm=warm,
-            rollout_getter=lambda: host.ROLLOUTS,
-            obj=obj,
+            problem, R, domain, sub_cfg, init_state=init_state,
+            rollout_getter=lambda: core.ROLLOUTS, t0=t0, obj=obj,
         )
-        plan, ext_meta = _finalize_plan_tensor(host, res.best_X, R, domain)
-        host.EXTRA.update(
+        rollouts_so_far += res.rollouts_used
+        total_gn_iters += res.gn_iters
+        total_accepted += res.accepted
+        combined_alphas.extend(res.alpha_hist)
+        for r_cnt, j_val, dt in res.trace:
+            combined_trace.append((r_cnt, min(best_J, j_val), dt))
+        if res.best_J < best_J:
+            best_J, best_X, best_S = res.best_J, res.best_X, res.best_S
+    return best_X, best_J, best_S, total_gn_iters, total_accepted, combined_alphas, combined_trace
+
+
+def plan_gn_fd(problem, x0):
+    R, domain = len(x0), problem.domain
+    cfg = _gn_config(default_iters=6 if R == 1 else 4)
+    obj, obj_meta = _build_shaped_objective(problem)
+    res = gn_fd_optimize(
+        problem, R, domain, cfg, warm=x0.detach().float().cpu(),
+        rollout_getter=lambda: core.ROLLOUTS,
+        obj=obj,
+    )
+    core.EXTRA.update(
+        J_warm=res.J_warm,
+        J_best=res.best_J,
+        gn_iters=res.gn_iters,
+        accepted=res.accepted,
+        fd_step=cfg.fd_step,
+        fd_mode=cfg.fd_mode,
+        loss=cfg.loss,
+        domain=domain.label(),
+        stop_reason=res.stop_reason,
+        alphas=res.alpha_hist,
+        step_alphas=list(cfg.step_alphas),
+        trace=res.trace,
+        **obj_meta,
+    )
+    return res.best_X, res.best_S
+
+
+def plan_cem_gn(problem, x0):
+    R, domain = len(x0), problem.domain
+    t0 = time.time()
+    prop_cfg = _proposal_config(domain, problem.kw, default_top_m=1)
+    gn_cfg = _gn_config(default_iters=4 if R == 1 else 3)
+    obj, obj_meta = _build_shaped_objective(problem)
+
+    prop = coarse_proposal(
+        problem, R, domain, prop_cfg, warm=x0.detach().float().cpu(),
+        keep_top_k=max(8, prop_cfg.top_m),
+        max_rollouts=gn_cfg.max_rollouts,
+        rollout_getter=lambda: core.ROLLOUTS,
+        t0=t0,
+        obj=obj,
+    )
+    selected = select_diverse_elites(
+        prop.elite_X, prop.elite_J,
+        top_m=prop_cfg.top_m,
+        pool_k=min(8, len(prop.elite_X)),
+        min_dist=prop_cfg.diverse_min_dist,
+    )
+    best_X, best_J, best_S, gn_iters, accepted, alphas, trace = _refine_elites(
+        problem, R, domain, prop, selected, gn_cfg, gn_cfg.max_rollouts, t0, obj)
+    core.EXTRA.update(
+        J_warm=prop.J_warm,
+        J_proposal=float(prop.elite_J[0].item()),
+        J_best=best_J,
+        gn_iters=gn_iters,
+        accepted=accepted,
+        fd_step=gn_cfg.fd_step,
+        fd_mode=gn_cfg.fd_mode,
+        loss=gn_cfg.loss,
+        domain=domain.label(),
+        proposal_n=prop_cfg.proposal_n,
+        proposal_iters=prop_cfg.proposal_iters,
+        top_m=len(selected),
+        alphas=alphas,
+        step_alphas=list(gn_cfg.step_alphas),
+        trace=trace,
+        **obj_meta,
+    )
+    return best_X, best_S
+
+
+def plan_cem_lbfgs(problem, x0):
+    R, domain = len(x0), problem.domain
+    t0 = time.time()
+    K = core.env("PLAN_K", 4)
+    prop_cfg = _proposal_config(domain, problem.kw, default_top_m=K)
+
+    prop = coarse_proposal(
+        problem, R, domain, prop_cfg, warm=x0.detach().float().cpu(),
+        keep_top_k=max(K, prop_cfg.proposal_elites),
+        rollout_getter=lambda: core.ROLLOUTS,
+        t0=t0,
+    )
+    k_eff = min(K, len(prop.elite_X))
+    return shooting.run_grad_shooting(
+        "lbfgs", problem, x0,
+        init_X=prop.elite_X[:k_eff],
+        default_k=4,
+        baseline=(prop.elite_X[0], float(prop.elite_J[0].item()), prop.elite_S[0]),
+        j_warm_override=prop.J_warm,
+        trace_prefix=prop.trace,
+        t0=t0,
+        extra_fields=dict(
+            J_proposal=float(prop.elite_J[0].item()),
+            proposal_n=prop_cfg.proposal_n,
+            proposal_iters=prop_cfg.proposal_iters,
+            top_k=k_eff,
+        ),
+    )
+
+
+def plan_cem_box(problem, x0):
+    R, domain, kw = len(x0), problem.domain, problem.kw
+    obj, obj_meta = _build_shaped_objective(problem)
+
+    raw_std = float(kw.get("robot_init_std", 0.3))
+    default_std = min(raw_std, 0.7 * domain.radius)
+    default_pop = int(kw.get("samples", 16)) * int(kw.get("num_batches", 4))
+    default_iters = int(kw.get("cem_steps", 4))
+    default_elites = int(kw.get("cutoff", max(1, default_pop // 8)))
+
+    max_rollouts_env = os.environ.get("PLAN_MAX_ROLLOUTS", "").strip()
+    max_rollouts = int(max_rollouts_env) if max_rollouts_env else None
+
+    cfg = CEMBoxConfig(
+        cem_iters=core.env("PLAN_CEM_ITERS", default_iters),
+        pop_size=core.env("PLAN_CEM_SAMPLES", default_pop),
+        elites=core.env("PLAN_CEM_ELITES", default_elites),
+        init_std=core.env("PLAN_INIT_STD", default_std),
+        momentum_mean=float(kw.get("momentum_mean", 0.0)),
+        momentum_std=float(kw.get("momentum_std", 0.7)),
+        max_rollouts=max_rollouts,
+    )
+    res = cem_box_optimize(
+        problem, R, domain, cfg, warm=x0.detach().float().cpu(),
+        rollout_getter=lambda: core.ROLLOUTS,
+        obj=obj,
+    )
+    core.EXTRA.update(
+        J_warm=res.J_warm,
+        J_elite=res.J_elite,
+        J_best=res.J_best,
+        cem_iters=len(res.iter_means),
+        pop_size=cfg.pop_size,
+        elites=min(cfg.elites, cfg.pop_size),
+        init_std=cfg.init_std,
+        domain=domain.label(),
+        trace=res.trace,
+        **obj_meta,
+    )
+    # the elite mean of the last iteration, and its per-view similarity averaged over the elites (as cem() returns)
+    return res.iter_means[-1], res.iter_rewards[-1]
+
+
+_h_gn_step0_jv0: List[Optional[float]] = [None]
+
+
+def plan_h_gn(problem, x0):
+    """H-JEPA-inspired test-time coarse-to-fine planner (zero simulator privilege). Searches its own balls, not the
+    call's domain.
+
+    - Measures current-frame View-0 native distance J_v0_init = |z_{0,v=0} - G_{v=0}|_1.
+    - Uses a RELATIVE drop threshold (J_v0_init < PLAN_H_REL * J_v0_step0, default 0.80) plus
+      optional minimum coarse steps (PLAN_H_MIN_COARSE, default 3) so step 0 NEVER misfires
+      into greedy H=1 before clearing an obstacle; falls back to absolute PLAN_H_TAU if > 0.
+    - Coarse regime: full horizon R with View-0-dominant weights (PLAN_COARSE_VW, default 1.0,0.0), calibrated
+      per-step ball radius (PLAN_COARSE_R, default 0.18m), native L1 + gentle smoothness, via coarse proposal
+      + Ray-GN refinement.
+    - Fine regime: short-horizon H_fine=1 Dual-View (0.5,0.5) Ray-GN (ball PLAN_FINE_R, default 0.25m) to collapse
+      View-0's monocular depth nullspace and lock onto the goal.
+    """
+    R = len(x0)
+    step = int(problem.kw.get("global_step", 0))
+    t0 = time.time()
+    z0_raw = core.extract_obs_features(problem.wm_state, problem.device)
+    J_v0_init: Optional[float] = None
+    if z0_raw is not None:
+        J_v0_init = float((z0_raw[:, 0] - problem.score.goal[:, 0]).abs().mean().item())
+    if step == 0 or _h_gn_step0_jv0[0] is None:
+        _h_gn_step0_jv0[0] = J_v0_init
+
+    tau_abs = core.env("PLAN_H_TAU", 0.0)
+    rel_thresh = core.env("PLAN_H_REL", 0.80)
+    min_coarse = core.env("PLAN_H_MIN_COARSE", 3)
+    if tau_abs > 0.0:
+        eff_tau = tau_abs
+        use_fine = (R <= 1) or (J_v0_init is not None and J_v0_init < eff_tau)
+    else:
+        ref = _h_gn_step0_jv0[0]
+        eff_tau = (rel_thresh * ref) if ref is not None else 0.0
+        use_fine = (R <= 1) or (step >= min_coarse and J_v0_init is not None and J_v0_init < eff_tau)
+
+    if use_fine:
+        R_fine = 1
+        fine_r = core.env("PLAN_FINE_R", 0.25)
+        fine_dom = ActionDomain(kind="ball", radius=fine_r, box=0.0, maxnorm=fine_r, embodiment_id=None)
+        V = problem.score.goal.shape[1]
+        fine_obj, obj_meta = _build_shaped_objective(
+            problem, cost_mode="native", reg_u=0.0, reg_smooth=0.0, reg_curv=0.0, view_weights=[1.0 / V] * V,
+        )
+        fine_cfg = GNConfig(
+            loss=os.environ.get("PLAN_FINE_LOSS", "l1"),
+            fd_mode="central",
+            fd_step=core.env("PLAN_FINE_FD_STEP", 0.02),
+            max_iters=core.env("PLAN_FINE_ITERS", 5),
+            max_rollouts=core.env("PLAN_FINE_MAX_ROLLOUTS", 70),
+            step_alphas=(0.25, 1.0, 2.0, 4.0, 8.0, 16.0),
+        )
+        res = gn_fd_optimize(
+            problem, R_fine, fine_dom, fine_cfg, warm=x0[:R_fine].detach().float().cpu(),
+            rollout_getter=lambda: core.ROLLOUTS,
+            t0=t0,
+            obj=fine_obj,
+        )
+        x = torch.zeros(R, 3, dtype=torch.float32)
+        x[:R_fine] = res.best_X
+        core.EXTRA.update(
+            h_regime="fine",
+            J_v0_init=J_v0_init,
+            J_v0_step0=_h_gn_step0_jv0[0],
+            h_tau=eff_tau,
             J_warm=res.J_warm,
             J_best=res.best_J,
             gn_iters=res.gn_iters,
             accepted=res.accepted,
-            fd_step=cfg.fd_step,
-            fd_mode=cfg.fd_mode,
-            loss=cfg.loss,
-            domain=domain.label(),
+            domain=fine_dom.label(),
             stop_reason=res.stop_reason,
             alphas=res.alpha_hist,
-            step_alphas=list(cfg.step_alphas),
             trace=res.trace,
             **obj_meta,
-            **ext_meta,
         )
-        return [res.best_S], [plan], [torch.zeros(R, 7)]
+        return x, res.best_S
 
-    def cem_gn(world_model, wm_state, goal_features, **kw):
-        _check_contract(goal_features, kw, host.mpc_utils)
-        problem = host._problem(world_model, wm_state, goal_features, kw)
-        R = host._horizon(kw)
-        domain = host.resolve_domain(world_model, wm_state, kw)
-        t0 = time.time()
-        prop_cfg = _proposal_config(domain, kw, default_top_m=1)
-        gn_cfg = _gn_config(R, default_iters=4 if R == 1 else 3)
-        warm = _extract_warm(kw, R)
-        obj, obj_meta = _build_shaped_objective(problem, wm_state)
-
-        prop = coarse_proposal(
-            problem, R, domain, prop_cfg, warm=warm,
-            keep_top_k=max(8, prop_cfg.top_m),
-            max_rollouts=gn_cfg.max_rollouts,
-            rollout_getter=lambda: host.ROLLOUTS,
-            t0=t0,
-            obj=obj,
-        )
-        selected = select_diverse_elites(
-            prop.elite_X, prop.elite_J,
-            top_m=prop_cfg.top_m,
-            pool_k=min(8, len(prop.elite_X)),
-            min_dist=prop_cfg.diverse_min_dist,
-        )
-
-        best_X = prop.elite_X[0]
-        best_J = float(prop.elite_J[0].item())
-        best_S = prop.elite_S[0]
-        total_gn_iters = 0
-        total_accepted = 0
-        combined_alphas: List[float] = []
-        combined_trace = list(prop.trace)
-        rollouts_so_far = prop.rollouts_used
-        n_sel = len(selected)
-
-        for m_idx, e_idx in enumerate(selected):
-            remaining = gn_cfg.max_rollouts - rollouts_so_far
-            if remaining <= 0:
-                break
-            share = max(1, remaining // max(1, n_sel - m_idx))
-            sub_cfg = GNConfig(
-                loss=gn_cfg.loss,
-                fd_mode=gn_cfg.fd_mode,
-                fd_step=gn_cfg.fd_step,
-                max_iters=gn_cfg.max_iters,
-                max_rollouts=share,
-                delta_frac=gn_cfg.delta_frac,
-                delta_floor=gn_cfg.delta_floor,
-                lambda_init_rel=gn_cfg.lambda_init_rel,
-                damping_multipliers=gn_cfg.damping_multipliers,
-                step_alphas=gn_cfg.step_alphas,
-                step_tol_m=gn_cfg.step_tol_m,
-                qp_max_iters=gn_cfg.qp_max_iters,
-                qp_tol=gn_cfg.qp_tol,
-                max_reject_retries=gn_cfg.max_reject_retries,
-                fp32=gn_cfg.fp32,
-            )
-            init_state = (
-                prop.elite_X[e_idx],
-                prop.elite_F[e_idx : e_idx + 1],
-                float(prop.elite_J[e_idx].item()),
-                prop.elite_S[e_idx],
-            )
-            res = gn_fd_optimize(
-                problem, R, domain, sub_cfg,
-                init_state=init_state,
-                rollout_getter=lambda: host.ROLLOUTS,
-                t0=t0,
-                obj=obj,
-            )
-            rollouts_so_far += res.rollouts_used
-            total_gn_iters += res.gn_iters
-            total_accepted += res.accepted
-            combined_alphas.extend(res.alpha_hist)
-            for r_cnt, j_val, dt in res.trace:
-                combined_trace.append((r_cnt, min(best_J, j_val), dt))
-            if res.best_J < best_J:
-                best_J = res.best_J
-                best_X = res.best_X
-                best_S = res.best_S
-
-        plan, ext_meta = _finalize_plan_tensor(host, best_X, R, domain)
-        host.EXTRA.update(
-            J_warm=prop.J_warm,
-            J_proposal=float(prop.elite_J[0].item()),
-            J_best=best_J,
-            gn_iters=total_gn_iters,
-            accepted=total_accepted,
-            fd_step=gn_cfg.fd_step,
-            fd_mode=gn_cfg.fd_mode,
-            loss=gn_cfg.loss,
-            domain=domain.label(),
-            proposal_n=prop_cfg.proposal_n,
-            proposal_iters=prop_cfg.proposal_iters,
-            top_m=len(selected),
-            alphas=combined_alphas,
-            step_alphas=list(gn_cfg.step_alphas),
-            trace=combined_trace,
-            **obj_meta,
-            **ext_meta,
-        )
-        return [best_S], [plan], [torch.zeros(R, 7)]
-
-    def cem_lbfgs(world_model, wm_state, goal_features, **kw):
-        _check_contract(goal_features, kw, host.mpc_utils)
-        problem = host._problem(world_model, wm_state, goal_features, kw)
-        R = host._horizon(kw)
-        domain = host.resolve_domain(world_model, wm_state, kw)
-        t0 = time.time()
-        K = host._env("PLAN_K", 4)
-        prop_cfg = _proposal_config(domain, kw, default_top_m=K)
-        warm = _extract_warm(kw, R)
-
-        prop = coarse_proposal(
-            problem, R, domain, prop_cfg, warm=warm,
-            keep_top_k=max(K, prop_cfg.proposal_elites),
-            rollout_getter=lambda: host.ROLLOUTS,
-            t0=t0,
-        )
-        k_eff = min(K, len(prop.elite_X))
-        init_X = prop.elite_X[:k_eff]
-        baseline = (prop.elite_X[0], float(prop.elite_J[0].item()), prop.elite_S[0])
-        return host._run_grad_shooting(
-            "lbfgs", world_model, wm_state, goal_features, kw,
-            init_X=init_X,
-            default_k=4,
-            baseline=baseline,
-            j_warm_override=prop.J_warm,
-            trace_prefix=prop.trace,
-            t0=t0,
-            extra_fields=dict(
-                J_proposal=float(prop.elite_J[0].item()),
-                proposal_n=prop_cfg.proposal_n,
-                proposal_iters=prop_cfg.proposal_iters,
-                top_k=k_eff,
-            ),
-        )
-
-    def cem_box(world_model, wm_state, goal_features, **kw):
-        _check_contract(goal_features, kw, host.mpc_utils)
-        problem = host._problem(world_model, wm_state, goal_features, kw)
-        R = host._horizon(kw)
-        domain = host.resolve_domain(world_model, wm_state, kw)
-        warm = _extract_warm(kw, R)
-        obj, obj_meta = _build_shaped_objective(problem, wm_state)
-
-        raw_std = float(kw.get("robot_init_std", 0.3))
-        default_std = min(raw_std, 0.7 * domain.radius)
-        default_pop = int(kw.get("samples", 16)) * int(kw.get("num_batches", 4))
-        default_iters = int(kw.get("cem_steps", 4))
-        default_elites = int(kw.get("cutoff", max(1, default_pop // 8)))
-
-        max_rollouts_env = os.environ.get("PLAN_MAX_ROLLOUTS", "").strip()
-        max_rollouts = int(max_rollouts_env) if max_rollouts_env else None
-
-        cfg = CEMBoxConfig(
-            cem_iters=host._env("PLAN_CEM_ITERS", default_iters),
-            pop_size=host._env("PLAN_CEM_SAMPLES", default_pop),
-            elites=host._env("PLAN_CEM_ELITES", default_elites),
-            init_std=host._env("PLAN_INIT_STD", default_std),
-            momentum_mean=float(kw.get("momentum_mean", 0.0)),
-            momentum_std=float(kw.get("momentum_std", 0.7)),
-            max_rollouts=max_rollouts,
-            fp32=bool(host._env("PLAN_FP32", 0)),
-        )
-        res = cem_box_optimize(
-            problem, R, domain, cfg, warm=warm,
-            rollout_getter=lambda: host.ROLLOUTS,
-            obj=obj,
-        )
-
-        means_7: List[torch.Tensor] = []
-        stds_7: List[torch.Tensor] = []
-        ext_meta: dict = {}
-        for idx, (m, s) in enumerate(zip(res.iter_means, res.iter_stds)):
-            m7 = torch.zeros(R, 7, dtype=torch.float32)
-            s7 = torch.zeros(R, 7, dtype=torch.float32)
-            if idx == len(res.iter_means) - 1:
-                m_exec, ext_meta = host.apply_face_extend(m, domain)
-                m7[:, :3] = m_exec
-            else:
-                m7[:, :3] = m
-            s7[:, :3] = s
-            means_7.append(m7)
-            stds_7.append(s7)
-
-        host.EXTRA.update(
-            J_warm=res.J_warm,
-            J_elite=res.J_elite,
-            J_best=res.J_best,
-            cem_iters=len(res.iter_means),
-            pop_size=cfg.pop_size,
-            elites=min(cfg.elites, cfg.pop_size),
-            init_std=cfg.init_std,
-            domain=domain.label(),
-            trace=res.trace,
-            **obj_meta,
-            **ext_meta,
-        )
-        return res.iter_rewards, means_7, stds_7
-
-    _h_gn_step0_jv0: List[Optional[float]] = [None]
-
-    def h_gn(world_model, wm_state, goal_features, **kw):
-        """H-JEPA-inspired test-time coarse-to-fine planner (zero simulator privilege).
-
-        - Measures current-frame View-0 native distance J_v0_init = |z_{0,v=0} - G_{v=0}|_1.
-        - Uses a RELATIVE drop threshold (J_v0_init < PLAN_H_REL * J_v0_step0, default 0.80) plus
-          optional minimum coarse steps (PLAN_H_MIN_COARSE, default 3) so step 0 NEVER misfires
-          into greedy H=1 before clearing an obstacle; falls back to absolute PLAN_H_TAU if > 0.
-        - Coarse regime: full horizon R with View-0-dominant weights (default 1.0,0.0), calibrated
-          per-step ball radius (default 0.18m), native L1 + gentle smoothness, via coarse proposal
-          + Ray-GN refinement.
-        - Fine regime: short-horizon H_fine=1 Dual-View (0.5,0.5) Ray-GN to collapse View-0's
-          monocular depth nullspace and lock onto the goal.
-        """
-        _check_contract(goal_features, kw, host.mpc_utils)
-        problem = host._problem(world_model, wm_state, goal_features, kw)
-        R = host._horizon(kw)
-        step = int(kw.get("global_step", 0))
-        t0 = time.time()
-        z0_raw = host.extract_obs_features(wm_state, problem.device) if hasattr(host, "extract_obs_features") else None
-        J_v0_init: Optional[float] = None
-        if z0_raw is not None:
-            J_v0_init = float((z0_raw[:, 0] - problem.score.goal[:, 0]).abs().mean().item())
-        if step == 0 or _h_gn_step0_jv0[0] is None:
-            _h_gn_step0_jv0[0] = J_v0_init
-
-        tau_abs = host._env("PLAN_H_TAU", 0.0)
-        rel_thresh = host._env("PLAN_H_REL", 0.80)
-        min_coarse = host._env("PLAN_H_MIN_COARSE", 3)
-        if tau_abs > 0.0:
-            eff_tau = tau_abs
-            use_fine = (R <= 1) or (J_v0_init is not None and J_v0_init < eff_tau)
-        else:
-            ref = _h_gn_step0_jv0[0]
-            eff_tau = (rel_thresh * ref) if ref is not None else 0.0
-            use_fine = (R <= 1) or (step >= min_coarse and J_v0_init is not None and J_v0_init < eff_tau)
-
-        if use_fine:
-            R_fine = 1
-            fine_r = host._env("PLAN_FINE_R", 0.25)
-            fine_dom = ActionDomain(kind="ball", radius=fine_r, box=0.0, maxnorm=fine_r, embodiment_id=None)
-            V = problem.score.goal.shape[1]
-            dual_w = [1.0 / V] * V
-            fine_obj, obj_meta = _build_shaped_objective(
-                problem, wm_state, cost_mode="native", reg_u=0.0, reg_smooth=0.0, reg_curv=0.0,
-                view_weights=dual_w,
-            )
-            fine_cfg = GNConfig(
-                loss=os.environ.get("PLAN_FINE_LOSS", "l1"),
-                fd_mode="central",
-                fd_step=host._env("PLAN_FINE_FD_STEP", 0.02),
-                max_iters=host._env("PLAN_FINE_ITERS", 5),
-                max_rollouts=host._env("PLAN_FINE_MAX_ROLLOUTS", 70),
-                step_alphas=(0.25, 1.0, 2.0, 4.0, 8.0, 16.0),
-                fp32=bool(host._env("PLAN_FP32", 0)),
-            )
-            warm_fine = _extract_warm(kw, R_fine)
-            res = gn_fd_optimize(
-                problem, R_fine, fine_dom, fine_cfg, warm=warm_fine,
-                rollout_getter=lambda: host.ROLLOUTS,
-                t0=t0,
-                obj=fine_obj,
-            )
-            plan = torch.zeros(R, 7, dtype=torch.float32)
-            plan[:R_fine, :3] = res.best_X
-            host.EXTRA.update(
-                h_regime="fine",
-                J_v0_init=J_v0_init,
-                J_v0_step0=_h_gn_step0_jv0[0],
-                h_tau=eff_tau,
-                J_warm=res.J_warm,
-                J_best=res.best_J,
-                gn_iters=res.gn_iters,
-                accepted=res.accepted,
-                domain=fine_dom.label(),
-                stop_reason=res.stop_reason,
-                alphas=res.alpha_hist,
-                trace=res.trace,
-                **obj_meta,
-            )
-            return [res.best_S], [plan], [torch.zeros(R, 7)]
-
-        # Coarse regime: full horizon R with View-0-dominant weights + calibrated ball + gentle smoothness
-        coarse_r = host._env("PLAN_BALL_R", 0.18)
-        coarse_dom = ActionDomain(kind="ball", radius=coarse_r, box=0.0, maxnorm=coarse_r, embodiment_id=None)
-        vw_str = os.environ.get("PLAN_COARSE_VW", "1.0,0.0").strip()
-        vw_list = [float(x) for x in vw_str.split(",") if x.strip()]
-        V = problem.score.goal.shape[1]
-        if len(vw_list) != V:
-            vw_list = [1.0 / V] * V
-        cm = os.environ.get("PLAN_COST_MODE", "native").strip().lower()
-        ru = host._env("PLAN_REG_U", 0.005)
-        rs = host._env("PLAN_REG_SMOOTH", 0.015)
-        rc = host._env("PLAN_REG_CURV", 0.005)
-        obj, obj_meta = _build_shaped_objective(
-            problem, wm_state, cost_mode=cm, reg_u=ru, reg_smooth=rs, reg_curv=rc, view_weights=vw_list,
-        )
-        prop_n = host._env("PLAN_PROPOSAL_N", 48)
-        top_m = host._env("PLAN_TOP_M", 2)
-        max_rolls = host._env("PLAN_MAX_ROLLOUTS", 145)
-        prop_cfg = ProposalConfig(
-            proposal_n=prop_n,
-            proposal_iters=host._env("PLAN_PROPOSAL_ITERS", 1),
-            proposal_elites=8,
-            top_m=top_m,
-            init_std=min(0.8 * coarse_r, 0.16),
-            fp32=bool(host._env("PLAN_FP32", 0)),
-        )
-        gn_cfg = GNConfig(
-            loss="l2" if (obj is not None and obj.is_cosine) else "l1",
-            fd_mode=os.environ.get("PLAN_FD_MODE", "forward"),
-            fd_step=host._env("PLAN_FD_STEP", 0.03),
-            max_iters=host._env("PLAN_GN_ITERS", 2),
-            max_rollouts=max_rolls,
-            step_alphas=(0.25, 1.0, 2.0, 4.0, 8.0, 16.0),
-            fp32=bool(host._env("PLAN_FP32", 0)),
-        )
-        warm = _extract_warm(kw, R)
-        prop = coarse_proposal(
-            problem, R, coarse_dom, prop_cfg, warm=warm,
-            keep_top_k=max(8, top_m),
-            max_rollouts=max_rolls,
-            rollout_getter=lambda: host.ROLLOUTS,
-            t0=t0,
-            obj=obj,
-        )
-        selected = select_diverse_elites(
-            prop.elite_X, prop.elite_J, top_m=top_m, pool_k=min(8, len(prop.elite_X)),
-        )
-        best_X = prop.elite_X[0]
-        best_J = float(prop.elite_J[0].item())
-        best_S = prop.elite_S[0]
-        total_gn_iters, total_accepted = 0, 0
-        combined_alphas: List[float] = []
-        combined_trace = list(prop.trace)
-        rollouts_so_far = prop.rollouts_used
-        for m_idx, e_idx in enumerate(selected):
-            remaining = max_rolls - rollouts_so_far
-            if remaining <= 0:
-                break
-            share = max(1, remaining // max(1, len(selected) - m_idx))
-            sub_cfg = GNConfig(
-                loss=gn_cfg.loss, fd_mode=gn_cfg.fd_mode, fd_step=gn_cfg.fd_step,
-                max_iters=gn_cfg.max_iters, max_rollouts=share,
-                step_alphas=gn_cfg.step_alphas, fp32=gn_cfg.fp32,
-            )
-            init_state = (
-                prop.elite_X[e_idx], prop.elite_F[e_idx : e_idx + 1],
-                float(prop.elite_J[e_idx].item()), prop.elite_S[e_idx],
-            )
-            res = gn_fd_optimize(
-                problem, R, coarse_dom, sub_cfg, init_state=init_state,
-                rollout_getter=lambda: host.ROLLOUTS, t0=t0, obj=obj,
-            )
-            rollouts_so_far += res.rollouts_used
-            total_gn_iters += res.gn_iters
-            total_accepted += res.accepted
-            combined_alphas.extend(res.alpha_hist)
-            for r_cnt, j_val, dt in res.trace:
-                combined_trace.append((r_cnt, min(best_J, j_val), dt))
-            if res.best_J < best_J:
-                best_J, best_X, best_S = res.best_J, res.best_X, res.best_S
-
-        plan = torch.zeros(R, 7, dtype=torch.float32)
-        plan[:, :3] = best_X
-        host.EXTRA.update(
-            h_regime="coarse",
-            J_v0_init=J_v0_init,
-            J_v0_step0=_h_gn_step0_jv0[0],
-            h_tau=eff_tau,
-            coarse_vw=vw_list,
-            J_warm=prop.J_warm,
-            J_proposal=float(prop.elite_J[0].item()),
-            J_best=best_J,
-            gn_iters=total_gn_iters,
-            accepted=total_accepted,
-            domain=coarse_dom.label(),
-            alphas=combined_alphas,
-            trace=combined_trace,
-            **obj_meta,
-        )
-        return [best_S], [plan], [torch.zeros(R, 7)]
-
-    return {
-        "gn_fd": gn_fd,
-        "cem_gn": cem_gn,
-        "cem_lbfgs": cem_lbfgs,
-        "cem_box": cem_box,
-        "h_gn": h_gn,
-    }
+    # Coarse regime: full horizon R with View-0-dominant weights + calibrated ball + gentle smoothness
+    coarse_r = core.env("PLAN_COARSE_R", 0.18)
+    coarse_dom = ActionDomain(kind="ball", radius=coarse_r, box=0.0, maxnorm=coarse_r, embodiment_id=None)
+    vw_str = os.environ.get("PLAN_COARSE_VW", "1.0,0.0").strip()
+    vw_list = [float(x) for x in vw_str.split(",") if x.strip()]
+    V = problem.score.goal.shape[1]
+    if len(vw_list) != V:
+        vw_list = [1.0 / V] * V
+    obj, obj_meta = _build_shaped_objective(
+        problem,
+        cost_mode=os.environ.get("PLAN_COST_MODE", "native").strip().lower(),
+        reg_u=core.env("PLAN_REG_U", 0.005),
+        reg_smooth=core.env("PLAN_REG_SMOOTH", 0.015),
+        reg_curv=core.env("PLAN_REG_CURV", 0.005),
+        view_weights=vw_list,
+    )
+    top_m = core.env("PLAN_TOP_M", 2)
+    max_rolls = core.env("PLAN_MAX_ROLLOUTS", 145)
+    prop_cfg = ProposalConfig(
+        proposal_n=core.env("PLAN_PROPOSAL_N", 48),
+        proposal_iters=core.env("PLAN_PROPOSAL_ITERS", 1),
+        proposal_elites=8,
+        top_m=top_m,
+        init_std=min(0.8 * coarse_r, 0.16),
+    )
+    gn_cfg = GNConfig(
+        loss="l2" if (obj is not None and obj.is_cosine) else "l1",
+        fd_mode=os.environ.get("PLAN_FD_MODE", "forward"),
+        fd_step=core.env("PLAN_FD_STEP", 0.03),
+        max_iters=core.env("PLAN_GN_ITERS", 2),
+        max_rollouts=max_rolls,
+        step_alphas=(0.25, 1.0, 2.0, 4.0, 8.0, 16.0),
+    )
+    prop = coarse_proposal(
+        problem, R, coarse_dom, prop_cfg, warm=x0.detach().float().cpu(),
+        keep_top_k=max(8, top_m),
+        max_rollouts=max_rolls,
+        rollout_getter=lambda: core.ROLLOUTS,
+        t0=t0,
+        obj=obj,
+    )
+    selected = select_diverse_elites(
+        prop.elite_X, prop.elite_J, top_m=top_m, pool_k=min(8, len(prop.elite_X)),
+    )
+    best_X, best_J, best_S, gn_iters, accepted, alphas, trace = _refine_elites(
+        problem, R, coarse_dom, prop, selected, gn_cfg, max_rolls, t0, obj)
+    core.EXTRA.update(
+        h_regime="coarse",
+        J_v0_init=J_v0_init,
+        J_v0_step0=_h_gn_step0_jv0[0],
+        h_tau=eff_tau,
+        coarse_vw=vw_list,
+        J_warm=prop.J_warm,
+        J_proposal=float(prop.elite_J[0].item()),
+        J_best=best_J,
+        gn_iters=gn_iters,
+        accepted=accepted,
+        domain=coarse_dom.label(),
+        alphas=alphas,
+        trace=trace,
+        **obj_meta,
+    )
+    return best_X, best_S

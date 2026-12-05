@@ -24,19 +24,30 @@ optimizer.
 
 ```
 planners/
-  planners.py        planner registry (cem, cmaes, gd, gn, mppi, adam, lbfgs, gn_fd, cem_gn, cem_lbfgs, cem_box, h_gn)
-  gn_planners.py     Ray-Extrapolated Gauss-Newton (Ray-GN), CEM->GN, ActionDomain projection
+  planners.py        the planner registry, solve() (the entry every planner shares) and make_planner (the log)
+  core.py            what every planner shares: the problem of a call, its cost, rollouts, the action domain
+  sampling.py        mppi, cmaes
+  gauss_newton.py    gn, gd (derivatives from rollouts: central differences or Gaussian smoothing)
+  shooting.py        adam, lbfgs (gradients by backpropagation through the predictor)
+  ray_gn.py          gn_fd (Ray-GN), cem_gn, cem_lbfgs, cem_box, h_gn
   probe_geometry.py  cross-scale geometry & detour probe (Probes A, B, C across 22M->1B)
   run_client.py      runs the official client with the chosen planner (+ Turing GQA SDPA & font fallbacks)
   summarize.py       tables from run folders (rollouts, backwards, plan_s, in-loop wall_s, J_exec)
   compare_runs.py    checks that two runs are the same episodes
   draw_setups.py     random setup seeds
 scripts/
+  run.sh             one preset on one task over a setup list (the entry for comparisons)
+  presets.sh         the planner settings run.sh uses, one line each
+  submit_all.sh      the full comparison as Slurm jobs: every task, split into shards (CHECK=1: what is missing)
+  slurm_job.sh       one shard of submit_all.sh, as a job
+  env_setup.example.sh  template for your environment file (ENV_SETUP)
   run_task.sh        one task, one planner, a list of setups (+ FAST_SERVER_WAIT=1)
   run_h200_scaleup.sh  turnkey H200 bf16 compiled launcher for 1B / 2B / 4B predictors
 viz/
   render_reel.py     side-by-side trajectory MP4 / filmstrip / Pareto card renderer
   build_dashboard.py generates TREE.md and interactive HTML dashboard from tree.json
+setups/
+  <task>.txt         the setups every planner is compared on
 tests/
   test_planners.py   CPU unit tests for Ray-GN, CEM->GN, domain projection & determinism (11 tests)
   test_viz.py        offline visualization & probe plotting tests (3 tests)
@@ -44,7 +55,11 @@ tests/
 
 ## Setup
 
-1. Clone `facebookresearch/robo_jepa` and set up its environment with its `scripts/setup_env.sh`
+Requirements: `ffmpeg` on the PATH (for the episode videos).
+
+1. Clone `facebookresearch/robo_jepa`, check out commit `f93106f` (`git checkout f93106f`: the task generation lives
+   there, so another commit can turn the same setup seed into another start and goal), and set up its environment
+   with its `scripts/setup_env.sh`
 2. Download the V-JEPA 2.1 encoder and a predictor (links in the official README), and arrange them as
 
 ```
@@ -59,26 +74,96 @@ $MODELS/wm-300m/encoder.pth.tar    # the encoder (a link is fine)
 export REPO=~/robo_jepa MODELS=~/checkpoints OUT=~/outputs
 
 TASK=push PLANNER=cem bash scripts/run_task.sh 300m 300k 0 1 2   # predictor size, checkpoint step, setups
-METRIC=final python planners/summarize.py closed $OUT/push      # one row per run
+METRIC=final python planners/summarize.py closed $OUT/push_paper   # one row per run
 ```
 
 | Setting | |
 |---|---|
 | `TASK` | `reach`, `objreach`, `obstacle` or `push`, with the settings of the official `reproduce_*.sh` |
-| `PAPER=1` | the paper's settings (its Table 14) instead; the differences are listed at the top of `scripts/run_task.sh` |
+| `PAPER=1` | 1 (default): the paper's settings (its Table 14); 0: the official scripts' easier settings. The differences are listed at the top of `scripts/run_task.sh` |
 | `SCENE` | the kitchen |
 | `PLANNER` | the optimizer (see Planners) |
 | `PLAN_SEED_OFFSET=k` | other random samples on the same setup |
-| `PLAN_BOX=b` | the planners search each coordinate of a step in [-b, b] metres (default 0.05 x `action_repeat`, what the model can see; for `obstacle` and `push`, whose steps reach the model unclipped, the client's `maxnorm`, 0.3); not used by `cem`; for `adam`, `lbfgs` and the `gn_planners.py` planners see the top of `planners/planners.py` |
-| `PLAN_FP32=0` or `1` | 0: the planners roll out in fp16, as `cem` does; 1: in fp32 (default 1 for `cmaes`, `gd`, `gn`, `mppi`; 0 for `adam`, `lbfgs` and the `gn_planners.py` planners) |
-| `PLAN_CHUNK=n` | the planners roll out n plans at a time (default 32); smaller uses less GPU memory |
+| `PLAN_BOX=b` | the planners search each coordinate of a step in [-b, b] metres; `PLAN_BOX=0`: the ball of radius `PLAN_BALL_R` (default the client's `maxnorm`, 0.3). Unset: the box 0.05 x `action_repeat` on `reach` and `objreach` (what the model can see), the ball on `obstacle` and `push` (their steps reach the model unclipped). Not used by `cem` |
+| `PLAN_FP32=0` or `1` | 1 (default): the planners roll out in fp32; 0: in fp16, as `cem` does |
+| `PLAN_CHUNK=n` | the planners roll out n plans at a time (default 32); smaller uses less GPU memory. `scripts/presets.sh` sets 8 on `reach` and `objreach` and for `cmaes`, 16 otherwise, which fits a 48 GB GPU with the 300M |
 | `DETERMINISTIC=0` | turns off the deterministic GPU kernels |
 | `METRIC=final` | `summarize.py` scores by the final reward instead of the paper's NCR |
 
-- Results: `$OUT/<task>/<run>/`, or `$OUT/<task>_paper/<run>/` with `PAPER=1`
+- Results: `$OUT/<task>_paper/<run>/`, or `$OUT/<task>/<run>/` with `PAPER=0`
 - Each planning call: one line in `<run>/plan_log.jsonl`: time, rollouts, GPU memory, the model's $J$ after each plan step, $J$ per iteration (the fields are listed in `make_planner`)
-- The same setup, run again, gives the same episode; `python planners/compare_runs.py $OUT/<task> <run a> <run b>` checks it, bit for bit
+- The same setup, run again, gives the same planner samples (seeded per call from the setup seed and the step). The
+  episode is close but not always bit for bit the same: RoboCasa's GPU rendering can differ by one in a few pixels.
+  `python planners/compare_runs.py $OUT/<task> <run a> <run b>` reports which arrays differ
 - New setup seeds: `python planners/draw_setups.py <generator seed> <how many>`
+
+## Compare planners on the same setups
+
+```bash
+bash scripts/run.sh obstacle gn_smooth 300m 300k   # task, preset, predictor size, checkpoint step
+bash scripts/run.sh obstacle ray_gn 300m 300k      # another planner: only the preset changes
+METRIC=final python planners/summarize.py closed $OUT/obstacle_paper gn_smooth_300m ray_gn_300m
+```
+
+Two runs are comparable only if all of these match:
+
+| Fixed | Value | Where |
+|---|---|---|
+| Setups | Reach 80, ObjectReach 40, ObstacleReach 50, ObjectPush 40 (each: kitchen, seed, object) | `setups/<task>.txt` |
+| Env settings | the paper's Table 14 (`PAPER=1`) | the default of `run_task.sh`; `scripts/run.sh` always sets it |
+| Official code | `facebookresearch/robo_jepa` at `f93106f` | Setup, step 1 |
+| Predictor | the size and step given to `run.sh`, e.g. `300m 300k` | `$MODELS/wm-<size>/` |
+| Precision | predictor in fp16, not compiled (as the official client runs it); planner rollouts in fp32 (`PLAN_FP32=1`) | `run_task.sh`, `planners/core.py` |
+| Action set per step | the box [-0.10, 0.10] per axis on `reach` and `objreach`, the ball of radius 0.3 on `obstacle` and `push` | `core.action_domain` |
+| Planner settings | one line per planner | `scripts/presets.sh` |
+| Planner random samples | seeded per call from (setup seed, step, `PLAN_SEED_OFFSET`) | `make_planner` in `planners/planners.py` |
+| Score | final reward (`METRIC=final`) or the paper's NCR | `planners/summarize.py` |
+
+Each run folder's `config.txt` records the settings it ran with.
+
+- Setups: `setups/<task>.txt`, one per line (`scene seed [object]`); another file as the 5th argument
+- Presets: `scripts/presets.sh`, one line per planner with its settings; every planner on a task searches the same set per step (the box [-0.10, 0.10] per axis on `reach` and `objreach`, the ball of radius 0.3 on `obstacle` and `push`)
+- Always `PAPER=1`; results in `$OUT/<task>_paper/<preset>_<size>/`
+- `SHARD=i/n`: runs every n-th setup of the list, starting at the i-th, into `<preset>_<size>_shard<i>of<n>/`; n jobs
+  with i = 1 ... n run the whole list once (one job per GPU):
+
+```bash
+for i in 1 2 3 4 5; do GPU=$((i - 1)) SHARD=$i/5 bash scripts/run.sh obstacle gn_smooth 300m 300k & done; wait   # 5 GPUs
+METRIC=final python planners/summarize.py closed $OUT/obstacle_paper \
+  gn_smooth_300m_shard1of5+gn_smooth_300m_shard2of5+gn_smooth_300m_shard3of5+gn_smooth_300m_shard4of5+gn_smooth_300m_shard5of5
+```
+
+- `PART=a`: appends `_a` to the folder, for one setup list split by hand over several jobs (pool them with `+` in `summarize.py`); `DRY=1`: prints the `run_task.sh` calls only
+
+## Run the full comparison
+
+Every task's full setup list, for one or more presets, as Slurm jobs of one GPU each. Nothing in it is tied to one
+cluster: the account and partition are sbatch's own variables, the environment is a file of yours.
+
+1. Copy `scripts/env_setup.example.sh` to `scripts/env_setup.sh` (ignored by git) and edit it: it activates the
+   robo_jepa environment (conda, or a container through `run_in_env`) and exports `REPO`, `MODELS`, `OUT`
+2. Submit, and check when the jobs are done:
+
+```bash
+export ENV_SETUP=scripts/env_setup.sh SBATCH_ACCOUNT=<account> SBATCH_PARTITION=<partition>
+DRY=1 bash scripts/submit_all.sh 300m 300k gn_smooth mppi cem32   # prints the sbatch commands
+bash scripts/submit_all.sh 300m 300k gn_smooth mppi cem32         # submits them
+CHECK=1 bash scripts/submit_all.sh 300m 300k gn_smooth mppi cem32 # per preset and task: done, missing, summarize command
+```
+
+| Setting | |
+|---|---|
+| `TASKS` | the tasks (default all four) |
+| `PER_JOB_<task>` | setups per job; defaults: 40 `reach`, 20 `objreach`, 4 `obstacle`, 5 `push` (`cem1024`: 6, 6, 1, 1), sized for a 4 h job |
+| `SBATCH_TIMELIMIT` | default 04:00:00 |
+| `SBATCH_GRES` | default `gpu:1` |
+| `SBATCH_ARGS` | any other sbatch option, e.g. `"--qos=normal"` |
+
+- Jobs: `rj_<task>_<preset>_<i>of<n>`, logs in `slurm_logs/`, results in `$OUT/<task>_paper/<preset>_<size>_shard<i>of<n>/`
+- `CHECK=1` counts the setups with an episode file against `setups/<task>.txt`, lists the missing ones, and prints
+  two commands: one that resubmits only the shards holding a missing setup (`SHARDS="3 7" TASKS=<task>`; such a
+  shard runs all its setups again), and the `summarize.py` call that pools all shards
+- One `obstacle` or `push` episode of `cem1024` takes several hours: raise `SBATCH_TIMELIMIT` where the cluster allows
 
 ## Example: CEM with 1024 samples against 32
 
@@ -111,11 +196,11 @@ Time per setup on one GPU: about 30 min with 1024 samples, a few minutes with 32
 | `gn_fd` | **Ray-Extrapolated Gauss–Newton (`Ray-GN`)**: derivative-free finite-difference damped Gauss–Newton (IRLS L1 or L2) with batched projected ray sweep ($\alpha \in \{0.25, 1, 2, 4, 8, 16\}$) |
 | `cem_gn` | **Side-camera hybrid (`CEM→GN`)**: 64-trajectory in-domain proposal followed by diverse top-$M$ `Ray-GN` refinement (pair with `VIEW_W=1,0` on $H=5$ `ObstacleReach`) |
 | `cem_lbfgs` | in-domain proposal followed by top-$K$ L-BFGS shooting refinement |
-| `cem_box` | domain-aware CEM respecting the per-step box (`PLAN_BOX`) or $\ell_2$ ball (`PLAN_BALL_R`) |
+| `cem_box` | domain-aware CEM respecting the per-step box or $\ell_2$ ball (`PLAN_BOX`) |
 | `h_gn` | coarse-to-fine threshold-switched CEM/GN baseline |
 
-Key `Ray-GN` / domain settings (see `planners/gn_planners.py` for the full list):
-- `PLAN_IGNORE_BOX=1 PLAN_BALL_R=0.10` (or `0.30`): optimize inside the unclipped $\ell_2$ ball $\rho = 0.10\text{ m}$ (or $0.30\text{ m}$).
+Key `Ray-GN` / domain settings (see `planners/ray_gn.py` for the full list):
+- `PLAN_BOX=0 PLAN_BALL_R=0.10` (or `0.30`): optimize inside the unclipped $\ell_2$ ball $\rho = 0.10\text{ m}$ (or $0.30\text{ m}$).
 - `PLAN_LOSS=l1` (default for `gn_fd`/`cem_gn`), `PLAN_FD_MODE=central` (`H=1`) or `forward` (`H=5`), `PLAN_FD_STEP=0.02` (`H=1`) or `0.03` (`H=5`), `PLAN_GN_ITERS=6` (`H=1`) or `4` (`H=5`), `VIEW_W=1,0` (side camera only for $H=5$).
 - `PLAN_CHUNK=16`: chunk large forward batches for 1B+ checkpoints on 48 GB GPUs; `FAST_SERVER_WAIT=1`: poll server socket instead of fixed 45 s sleep.
 
@@ -128,8 +213,10 @@ The gradient planners patch two parts of the official rollout while they run: it
 detached and in place, and its pose update goes through numpy. Both are restored afterwards, and the forward values
 are unchanged. Runs are tagged `<planner>_k<K>_it<iters>`, and `summarize.py` also counts their backward passes.
 
-A new planner is a function with the same inputs and outputs as the official `cem()`, added to `PLANNERS` in
-`planners/planners.py` (the top of that file says how, and lists the pieces every planner shares).
+Every planner but `cem` is a function `plan(problem, x0)` that returns the plan and, if it has them, the plan's
+per-view similarities; `solve()` in `planners/planners.py` builds the problem, the start `x0` (the previous plan), the
+action domain and the precision for all of them, and returns what the official `cem()` returns. A new planner is such
+a function added to `PLANNERS` (the top of `planners/core.py` says what `problem` offers).
 
 ## Reference
 
