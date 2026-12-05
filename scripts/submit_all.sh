@@ -33,7 +33,7 @@ if [ "${CHECK:-0}" = 1 ]; then
   : "${OUT:?ENV_SETUP must export OUT}"
   for preset in $PRESETS; do
     for task in $TASKS; do
-      dirs=$(cd "$OUT/${task}_paper" 2>/dev/null && ls -d ${preset}_${SIZE}_shard*of* 2>/dev/null || true)
+      dirs=$(cd "$OUT/${task}_paper" 2>/dev/null && ls -d ${preset}${SEARCH:+_$SEARCH}_${SIZE}_shard*of* 2>/dev/null || true)
       done_seeds=$(for d in $dirs; do ls "$OUT/${task}_paper/$d" | sed -n 's/^ep_ts\([0-9]*\)_0\.npz$/\1/p'; done | sort -u)
       missing=$(comm -23 <(setups "$task" | sort -u) <(echo "$done_seeds" | grep . | sort -u) | sort -n)
       total=$(setups "$task" | wc -l)

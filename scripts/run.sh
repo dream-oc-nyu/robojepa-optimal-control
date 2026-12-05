@@ -22,7 +22,7 @@ if [ -n "${SHARD:-}" ]; then
 fi
 source "$HERE/scripts/presets.sh"
 preset "$PRESET" "$TASK"
-TAG=${TAG:-${PRESET}_${SIZE}${PART:+_$PART}}
+TAG=${TAG:-${PRESET}${SEARCH:+_$SEARCH}_${SIZE}${PART:+_$PART}}
 [ -z "${SHARD:-}" ] || TAG=${TAG}_shard${SHARD_I}of${SHARD_N}
 export TASK PAPER=1 TAG
 export FAST_SERVER_WAIT=${FAST_SERVER_WAIT:-1}  # start as soon as the env server answers, not after 45 s
