@@ -75,7 +75,7 @@ srun --account=torch_pr_564_tandon_advanced --partition=h200_tandon,h200_public,
 nvidia-smi -L
 TASK=reach PLANNER=cem SAMPLES=32 NUM_BATCHES=1 bash scripts/run_task.sh 300m 300k 0
 TASK=reach PLANNER=adam bash scripts/run_task.sh 300m 300k 0     # the gradient planner (or PLANNER=lbfgs)
-METRIC=final python planners/summarize.py closed $OUT/reach
+METRIC=final python planners/summarize.py closed $OUT/reach_paper
 ```
 
 ### Batch job
@@ -109,10 +109,11 @@ bash scripts/run_task.sh "$@"
 ```
 
 Rerunning a setup under the same tag appends to `plan_log.jsonl` and overwrites the episode file. `summarize.py`
-counts only the last run of each setup, but you can also delete the folder first (`rm -rf $OUT/<task>/<tag>`).
+counts only the last run of each setup, but you can also delete the folder first (`rm -rf $OUT/<task>_paper/<tag>`).
 
 With the default CEM (1024 samples) a setup takes about 30 min, so set `--time` to fit the number of setups, or split
-them across several jobs. Runs of the same setup give identical episodes, so the outputs can be combined.
+them across several jobs (or use `scripts/run.sh` with `SHARD=i/n`, README). Different setups are independent
+episodes, so the outputs of several jobs can be combined (`+` in `summarize.py`).
 Then: `METRIC=final python planners/summarize.py closed $OUT/<task>`.
 
 Useful commands: `squeue -u $USER`, `scancel <jobid>`, `tail -f robojepa_<jobid>.log`, and
@@ -120,7 +121,7 @@ Useful commands: `squeue -u $USER`, `scancel <jobid>`, `tail -f robojepa_<jobid>
 
 ## 7. Gradient planners (Adam, L-BFGS)
 
-Both descend J by backpropagation through the predictor (`planners/planners.py`). Run folders are tagged
+Both descend J by backpropagation through the predictor (`planners/shooting.py`). Run folders are tagged
 `<planner>_k<K>_it<iters>`, for example `adam_k8_it20` and `lbfgs_k8_it10`.
 
 ### First: one setup, interactively
@@ -135,7 +136,7 @@ TASK=reach PLANNER=lbfgs bash scripts/run_task.sh 300m 300k 0
 python - <<'EOF'
 import json, os
 for tag in ("adam_k8_it20", "lbfgs_k8_it10"):
-    for line in open(os.path.expandvars(f"$OUT/reach/{tag}/plan_log.jsonl")):
+    for line in open(os.path.expandvars(f"$OUT/reach_paper/{tag}/plan_log.jsonl")):
         r = json.loads(line)
         print(tag, r["global_step"], f"J {r['J_warm']:.4f} -> {r['J_best']:.4f}", "nonfinite", r["nonfinite"],
               f"{r['seconds']:.1f}s", f"peak {r['gpu_mem_peak_gb']:.1f} GB")
@@ -146,7 +147,7 @@ What to check:
 
 | You see | Do |
 |---|---|
-| `nonfinite` above 0 | gradients overflow or underflow in fp16: lower `PLAN_LOSS_SCALE` (default 4096) on overflow, or run in fp32 with `PLAN_FP32=1` |
+| `nonfinite` above 0 | gradients overflow or underflow: lower `PLAN_LOSS_SCALE` (default 4096) on overflow; with `PLAN_FP32=0` (fp16), go back to fp32 |
 | `J_best` equal to `J_warm` | no progress: raise `PLAN_LR` (Adam: 0.3), or check that `nonfinite` is 0 |
 | CUDA out of memory | `PLAN_GRAD_CHUNK=2`, or `1` (candidates per forward+backward pass; default 4) |
 
@@ -178,14 +179,14 @@ land in the same folder as the default run's.
 | `PLAN_INIT_STD` | the client's `robot_init_std` (0.3) | std of the perturbations |
 | `PLAN_GRAD_CHUNK` | 4 | candidates per forward+backward pass |
 | `PLAN_LOSS_SCALE` | 4096 | J is multiplied by this before the fp16 backward pass |
-| `PLAN_FP32` | 0 | 1: gradient rollouts in fp32 |
+| `PLAN_FP32` | 1 | 0: rollouts in fp16, as CEM |
 | `PLAN_HISTORY` | 20 | L-BFGS history size |
 | `PLAN_LOSS` | `l2` | the cost descended: `l2` (mean squared feature error) or `l1`. Plans are still chosen and reported by L1, as CEM's |
 
 ### Compare against CEM
 
 ```bash
-METRIC=final python planners/summarize.py closed $OUT/reach cem_16x64_15-10 adam_k8_it20 lbfgs_k8_it10
+METRIC=final python planners/summarize.py closed $OUT/reach_paper cem_16x64_15-10 adam_k8_it20 lbfgs_k8_it10
 ```
 
 This gives one row per planner: rollouts, backward passes (each costs about two forward ones), planning and episode

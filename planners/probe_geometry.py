@@ -691,7 +691,7 @@ def run_probe_a(
     """Evaluate cached/uncached parity, autodiff vs tiny-FD, multi-scale FD, and sim-encoded FD."""
     import torch
 
-    scorer = planners_mod.Scorer(goal_features, [0.5, 0.5], device)
+    scorer = planners_mod.core.Scorer(goal_features, [0.5, 0.5], device)
     obs_meta = {
         "pose": seed_snap["init_pose"],
         "proprio_robocasa": seed_snap["init_proprio_robocasa"],
@@ -719,9 +719,9 @@ def run_probe_a(
         if emb_list and emb_id >= len(emb_list):
             continue
         wm_state = _build_wm_state(wm, obs_features, obs_meta, emb_id, device)
-        prob_cached = planners_mod.Problem(wm_state, goal_features, [0.5, 0.5], wm.step, device, True,
+        prob_cached = planners_mod.core.Problem(wm_state, goal_features, [0.5, 0.5], wm.step, device, True,
             maxnorm=0.30 if emb_id == 3 else 0.05, repeat=1)
-        prob_uncached = planners_mod.Problem(wm_state, goal_features, [0.5, 0.5], wm.step, device, False,
+        prob_uncached = planners_mod.core.Problem(wm_state, goal_features, [0.5, 0.5], wm.step, device, False,
             maxnorm=0.30 if emb_id == 3 else 0.05, repeat=1)
 
         # Small interior non-zero action point (inside emb=2's 0.05m OSC saturation bound!)
@@ -749,7 +749,7 @@ def run_probe_a(
         # (A2) Autodiff gradients (fp32 L1, fp32 L2, fp16 L1)
         def _ad_grad(use_fp32: bool, loss_mode: str = "l1", loss_scale: float = 1.0) -> tuple[np.ndarray, bool]:
             x_var = x_eval.clone().detach().requires_grad_(True)
-            with planners_mod._differentiable(use_fp32):
+            with planners_mod.shooting.differentiable(use_fp32):
                 if not use_fp32:
                     with torch.amp.autocast("cuda", dtype=torch.float16, enabled=True):
                         f_out = prob_cached.features(x_var, count=False)
@@ -795,7 +795,7 @@ def run_probe_a(
         # (A3) Multi-scale finite differences on step-0 translation around u=0 (directly aligned with sim FD & g_phys!)
         x_zero = torch.zeros((1, H, 3), device=device, dtype=torch.float32)
         x_zero_var = x_zero.clone().requires_grad_(True)
-        with planners_mod._differentiable(True):
+        with planners_mod.shooting.differentiable(True):
             f_z = prob_cached.features(x_zero_var, count=False)
             (g_z,) = torch.autograd.grad(scorer.J(f_z).sum(), x_zero_var)
         g_ad_u0_step0 = np.nan_to_num(g_z.detach().float().cpu().numpy()[0, 0])
@@ -876,7 +876,7 @@ def run_probe_b(
     emb_id = 3 if (not emb_list or 3 < len(emb_list)) else 0
     H = 5
     wm_state = _build_wm_state(wm, obs_features, obs_meta, emb_id, device)
-    prob = planners_mod.Problem(wm_state, real_goal_features, [0.5, 0.5], wm.step, device, True,
+    prob = planners_mod.core.Problem(wm_state, real_goal_features, [0.5, 0.5], wm.step, device, True,
         maxnorm=0.30 if emb_id == 3 else 0.05, repeat=1)
 
     goal_real = real_goal_features.flatten(3, 5)[:, 0].float().to(device)     # [1, V, D]
@@ -972,7 +972,7 @@ def run_probe_c(
 
     obs_features = _encode_images_dict(wm, route_snap["init_images"], device)
     goal_features = _encode_images_dict(wm, route_snap["goal_images"], device)
-    scorer = planners_mod.Scorer(goal_features, [0.5, 0.5], device)
+    scorer = planners_mod.core.Scorer(goal_features, [0.5, 0.5], device)
     obs_meta = {
         "pose": route_snap["init_pose"],
         "proprio_robocasa": route_snap["init_proprio_robocasa"],
@@ -980,7 +980,7 @@ def run_probe_c(
     emb_list = getattr(wm.transition_model, "embodiment_list", None) or []
     emb_id = 3 if (not emb_list or 3 < len(emb_list)) else 0
     wm_state = _build_wm_state(wm, obs_features, obs_meta, emb_id, device)
-    prob = planners_mod.Problem(wm_state, goal_features, [0.5, 0.5], wm.step, device, True,
+    prob = planners_mod.core.Problem(wm_state, goal_features, [0.5, 0.5], wm.step, device, True,
         maxnorm=0.30 if emb_id == 3 else 0.05, repeat=1)
     D = scorer.goal.shape[-1]
 

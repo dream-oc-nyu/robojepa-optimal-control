@@ -1,4 +1,4 @@
-"""The sampling planners of planners.py on a stub problem with a known optimum, without the world model (CPU).
+"""The sampling planners (planners/sampling.py) on a stub problem with a known optimum, without the world model (CPU).
 
     REPO=<robo_jepa clone> python tests/test_planners_stub.py
 
@@ -14,6 +14,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "planners"), os.environ["REPO"]]
 
 import torch  # noqa: E402
 
+import core  # noqa: E402
 import planners  # noqa: E402
 
 
@@ -34,7 +35,7 @@ class Stub:
 
     def features(self, X, count=True):
         if count:
-            planners.ROLLOUTS += len(X)
+            core.ROLLOUTS += len(X)
         return X
 
 
@@ -42,21 +43,19 @@ torch.manual_seed(0)
 for R in (1, 3):
     c = torch.tensor([0.06, -0.04, 0.08]).repeat(R, 1)
     stub = Stub(c)
-    planners._problem = lambda *a, **k: stub  # noqa: E731
     cases = {
-        "mppi": (planners._mppi, {"MPPI_SAMPLES": "64", "MPPI_ITERS": "15", "MPPI_SIGMA": "0.2"}),
-        "cmaes": (planners._cmaes, {"CMA_SAMPLES": "16", "CMA_ITERS": "40", "CMA_SIGMA": "0.05"}),
+        "mppi": {"MPPI_SAMPLES": "64", "MPPI_ITERS": "15", "MPPI_SIGMA": "0.2"},
+        "cmaes": {"CMA_SAMPLES": "16", "CMA_ITERS": "40", "CMA_SIGMA": "0.05"},
     }
-    for name, (fn, env) in cases.items():
+    for name, env in cases.items():
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
-        planners.ROLLOUTS = 0
-        _, means, _ = fn(None, None, None, rollout=R, prev_actions=None)
+        core.ROLLOUTS = 0
+        x, _ = planners.PLANNERS[name](stub, torch.zeros(R, 3))
         for k, v in old.items():
             os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
-        x = means[-1][:R, :3]
         err = (x - c).norm().item()
         tol = 0.01
-        print(f"H={R} {name:16s} |x - c| = {err:.4f}, rollouts {planners.ROLLOUTS}")
+        print(f"H={R} {name:16s} |x - c| = {err:.4f}, rollouts {core.ROLLOUTS}")
         assert err < tol, (name, R, err)
 print("sampling planners: ok")

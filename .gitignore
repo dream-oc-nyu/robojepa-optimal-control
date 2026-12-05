@@ -12,3 +12,5 @@ experiments/
 *.synctex.gz
 *.npz
 *.mp4
+scripts/env_setup.sh
+slurm_logs/

@@ -11,14 +11,15 @@
 #       bash scripts/run_task.sh <size> <step> <seed> [seed ...]
 #
 # MODELS/wm-<size>/ holds cooldown_<size>_<step>.pth.tar, config.json and encoder.pth.tar (README, Setup).
-# Every seed listed runs in one client process, against one env server. Results go to OUT/<task>/<TAG>/ (with PAPER=1
-# OUT/<task>_paper/<TAG>/; TAG defaults to the planner and its budget).
+# Every seed listed runs in one client process, against one env server. Results go to OUT/<task>_paper/<TAG>/ (with
+# PAPER=0 OUT/<task>/<TAG>/; TAG defaults to the planner and its budget).
 #
 # TASK (default reach): reach | objreach | obstacle | push, with the settings of the official
 # scripts/deployment/examples/reproduce_*.sh. The seed picks the start and the goal; SCENE is the env's scene seed
 # (reach, objreach, obstacle; default 0) or the target kitchen (push: 1-10, default 4, as reproduce_push.sh; larger
 # values are taken mod 10, 0 = 10). ObjectReach carries OBJECT (default banana).
-# PAPER=1: the env settings of the paper's Table 14 where the official scripts differ:
+# PAPER=1 (default): the env settings of the paper's Table 14 where the official scripts differ; PAPER=0: the
+# official scripts' settings, which are easier:
 #   Reach          start-goal 0.25-0.35 m (script: 0-0.30), a held-out target kitchen (script: a pretraining one)
 #   ObjectReach    start-goal 0.11-0.26 m in a held-out target kitchen, [1,2,3,4,5,6,8,9,10][SCENE % 9], scene seed 0
 #   ObstacleReach  start-goal 0.25-0.50 m (script: 0.40-0.80), 18 steps (script: 5), obstacle clearance and jitter
@@ -30,7 +31,10 @@ set -e
 SIZE=$1; STEP=$2; shift 2; SEEDS="$@"
 TASK=${TASK:-reach}
 [ "$TASK" = push ] && SCENE=${SCENE:-4} || SCENE=${SCENE:-0}
-PAPER=${PAPER:-0}
+PAPER=${PAPER:-1}
+if [ "$PAPER" != 1 ] && [ "$TASK" != push ]; then
+  echo "run_task.sh: note: PAPER=$PAPER is the official scripts' easier setting, not the paper's Table 14" >&2
+fi
 if [ "$TASK" = obstacle ]; then
   ROLLOUT=${ROLLOUT:-5}; EMBODIMENT=${EMBODIMENT:-3}
   TASK_FLAGS="--obstacle_reach_task --reach_clear_radius 1.0 --kitchen_split target"
@@ -70,7 +74,7 @@ else
     TASK_FLAGS="--reach_task --reach_max_distance 0.30 --reach_clear_radius 1.0"
   fi
 fi
-# the planners' action box (planners.py, gn_planners.py) depends on the embodiment: the clipped one (2: reach,
+# the planners' action domain (planners/core.py, action_domain) depends on the embodiment: the clipped one (2: reach,
 # objreach) sees 0.05 m x action_repeat per axis; the state-delta one (3: obstacle, push) passes translation in
 # metres, unclipped, so the only bound is the client's maxnorm ball (0.3 below)
 export EMBODIMENT
