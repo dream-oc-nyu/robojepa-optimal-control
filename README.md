@@ -84,7 +84,7 @@ METRIC=final python planners/summarize.py closed $OUT/push_paper   # one row per
 | `PLAN_SEED_OFFSET=k` | other random samples on the same setup |
 | `PLAN_BOX=b` | the planners search each coordinate of a step in [-b, b] metres; `PLAN_BOX=0`: the ball of radius `PLAN_BALL_R` (default the client's `maxnorm`, 0.3). Unset: the box 0.05 x `action_repeat` on `reach` and `objreach` (what the model can see), the ball on `obstacle` and `push` (their steps reach the model unclipped). Not used by `cem` |
 | `PLAN_FP32=0` or `1` | 1 (default): the planners roll out in fp32; 0: in fp16, as `cem` does |
-| `PLAN_CHUNK=n` | the planners roll out n plans at a time (default 32); smaller uses less GPU memory |
+| `PLAN_CHUNK=n` | the planners roll out n plans at a time (default 32); smaller uses less GPU memory. `scripts/presets.sh` sets 8 on `reach` and `objreach` and for `cmaes`, 16 otherwise, which fits a 48 GB GPU with the 300M |
 | `DETERMINISTIC=0` | turns off the deterministic GPU kernels |
 | `METRIC=final` | `summarize.py` scores by the final reward instead of the paper's NCR |
 

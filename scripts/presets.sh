@@ -4,13 +4,17 @@
 # Every planner on a task searches the same set per step: the per-axis box [-0.10, 0.10] on reach and objreach (what
 # the model sees: 0.05 m per world-model step, 2 steps per action); on obstacle and push, whose steps reach the model
 # unclipped, the client's maxnorm ball (radius 0.3), the default of every planner there (PLAN_BOX unset).
+# PLAN_CHUNK: what fits a 48 GB GPU with the 300M (a set PLAN_CHUNK wins).
 
 preset() {
+  local chunk=16
   case $2 in
-    reach|objreach) export PLAN_BOX=0.10 ;;
+    reach|objreach) export PLAN_BOX=0.10; chunk=8 ;;
     obstacle|push)  unset PLAN_BOX ;;
     *) echo "unknown task $2" >&2; return 1 ;;
   esac
+  [ "$1" != cmaes ] || chunk=8
+  export PLAN_CHUNK=${PLAN_CHUNK:-$chunk}
   case $1 in
     cem1024)   export PLANNER=cem SAMPLES=16 NUM_BATCHES=64 CEM_ITERS=15 STEP_CEM=10 CUTOFF=20 ;;  # the paper's CEM
     cem32)     export PLANNER=cem SAMPLES=32 NUM_BATCHES=1 CEM_ITERS=15 STEP_CEM=10 CUTOFF=4 ;;
