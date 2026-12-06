@@ -21,7 +21,12 @@ per_job() {  # fits a 4 h job
   if [ "$1" = cem1024 ]; then
     case $2 in reach|objreach) echo 6 ;; *) echo 1 ;; esac
   else
-    case $2 in reach) echo 40 ;; objreach) echo 20 ;; obstacle) echo 4 ;; push) echo 5 ;; esac
+    case $SIZE in  # larger predictors plan more slowly, so fewer setups per job
+      1b)    case $2 in reach) echo 20 ;; objreach) echo 10 ;; *) echo 3 ;; esac ;;
+      2b|4b) case $2 in reach) echo 12 ;; objreach) echo 6 ;; *) echo 2 ;; esac ;;
+      8b)    case $2 in reach) echo 4 ;; objreach) echo 2 ;; *) echo 1 ;; esac ;;
+      *)     case $2 in reach) echo 40 ;; objreach) echo 20 ;; obstacle) echo 4 ;; push) echo 5 ;; esac ;;
+    esac
   fi
 }
 setups() { grep -v '^\s*\(#\|$\)' "$HERE/setups/$1.txt" | awk '{print $2}'; }
@@ -58,8 +63,8 @@ mkdir -p "$HERE/slurm_logs"
 for preset in $PRESETS; do
   for task in $TASKS; do
     n=$(nshards "$preset" "$task")
-    if [ "$preset" = cem1024 ] && { [ "$task" = obstacle ] || [ "$task" = push ]; }; then
-      echo "note: one $task episode of cem1024 takes several hours; raise SBATCH_TIMELIMIT where the cluster allows" >&2
+    if { [ "$preset" = cem1024 ] || [ "$SIZE" = 8b ]; } && { [ "$task" = obstacle ] || [ "$task" = push ]; }; then
+      echo "note: one $task episode of $preset at $SIZE may take over 4 h; raise SBATCH_TIMELIMIT where the cluster allows" >&2
     fi
     for i in ${SHARDS:-$(seq 1 "$n")}; do
       [ "$i" -ge 1 ] && [ "$i" -le "$n" ] || { echo "shard $i: $task has shards 1-$n"; exit 1; }

@@ -155,7 +155,7 @@ CHECK=1 bash scripts/submit_all.sh 300m 300k gn_smooth mppi cem32 # per preset a
 | Setting | |
 |---|---|
 | `TASKS` | the tasks (default all four) |
-| `PER_JOB_<task>` | setups per job; defaults: 40 `reach`, 20 `objreach`, 4 `obstacle`, 5 `push` (`cem1024`: 6, 6, 1, 1), sized for a 4 h job |
+| `PER_JOB_<task>` | setups per job; defaults: 40 `reach`, 20 `objreach`, 4 `obstacle`, 5 `push` (`cem1024`: 6, 6, 1, 1), sized for a 4 h job; fewer with the 1B to 8B predictors (`submit_all.sh`) |
 | `SBATCH_TIMELIMIT` | default 04:00:00 |
 | `SBATCH_GRES` | default `gpu:1` |
 | `SBATCH_ARGS` | any other sbatch option, e.g. `"--qos=normal"` |
@@ -203,7 +203,7 @@ Time per setup on one GPU: about 30 min with 1024 samples, a few minutes with 32
 Key `Ray-GN` / domain settings (see `planners/ray_gn.py` for the full list):
 - `PLAN_BOX=0 PLAN_BALL_R=0.10` (or `0.30`): optimize inside the unclipped $\ell_2$ ball $\rho = 0.10\text{ m}$ (or $0.30\text{ m}$).
 - `PLAN_LOSS=l1` (default for `gn_fd`/`cem_gn`), `PLAN_FD_MODE=central` (`H=1`) or `forward` (`H=5`), `PLAN_FD_STEP=0.02` (`H=1`) or `0.03` (`H=5`), `PLAN_GN_ITERS=6` (`H=1`) or `4` (`H=5`), `VIEW_W=1,0` (side camera only for $H=5$).
-- `PLAN_CHUNK=16`: chunk large forward batches for 1B+ checkpoints on 48 GB GPUs; `FAST_SERVER_WAIT=1`: poll server socket instead of fixed 45 s sleep.
+- `FAST_SERVER_WAIT=1`: poll server socket instead of fixed 45 s sleep.
 
 Settings of `adam` and `lbfgs`: `PLAN_K` candidates (default 8: the warm start and perturbations of it),
 `PLAN_ITERS` (default 20 Adam, 10 L-BFGS), `PLAN_LR`, and `PLAN_LOSS`; the rest are at the top of

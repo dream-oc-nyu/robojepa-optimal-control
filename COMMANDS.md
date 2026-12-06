@@ -179,7 +179,7 @@ land in the same folder as the default run's.
 | `PLAN_INIT_STD` | the client's `robot_init_std` (0.3) | std of the perturbations |
 | `PLAN_GRAD_CHUNK` | 4 | candidates per forward+backward pass |
 | `PLAN_LOSS_SCALE` | 4096 | J is multiplied by this before the fp16 backward pass |
-| `PLAN_FP32` | 1 | 0: rollouts in fp16, as CEM |
+| `PLAN_FP32` | 1 (0 with the 1B to 8B predictors) | 0: rollouts in fp16, as CEM |
 | `PLAN_HISTORY` | 20 | L-BFGS history size |
 | `PLAN_LOSS` | `l2` | the cost descended: `l2` (mean squared feature error) or `l1`. Plans are still chosen and reported by L1, as CEM's |
 
