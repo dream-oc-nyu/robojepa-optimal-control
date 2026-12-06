@@ -29,6 +29,8 @@
 # The CEM settings default to the official ones (CEM_ITERS, STEP_CEM, SAMPLES, NUM_BATCHES, CUTOFF).
 set -e
 SIZE=$1; STEP=$2; shift 2; SEEDS="$@"
+# 1B to 8B: plan in fp16 by default, for speed and memory
+case $SIZE in 1b|2b|4b|8b) export PLAN_FP32=${PLAN_FP32:-0} ;; esac
 TASK=${TASK:-reach}
 [ "$TASK" = push ] && SCENE=${SCENE:-4} || SCENE=${SCENE:-0}
 PAPER=${PAPER:-1}
