@@ -27,6 +27,7 @@ preset() {
     adam)      export PLANNER=adam ;;   # run_task.sh's defaults
     lbfgs)     export PLANNER=lbfgs ;;  # run_task.sh's defaults
     ray_gn)    export PLANNER=gn_fd ;;  # run_task.sh's defaults
+    gn_smooth_patch) export PLANNER=gn GN_ITERS=10 GN_SIGMA=0.20 GN_SAMPLES=32 GN_SIGMA_DECAY=0.7 PLAN_PATCH_POW=4 ;;
     *) echo "unknown preset $1" >&2; return 1 ;;
   esac
 }
