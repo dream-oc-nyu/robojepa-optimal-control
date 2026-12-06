@@ -4,7 +4,7 @@ A planner is a function plan(problem, x0) -> (x, sims) (see planners.py):
     problem.features(X)   plans X [N, R, 3] (the translation of each of R steps) -> features of the last predicted
                           step [N, V, D], counted in ROLLOUTS
     problem.score.J(F)    the cost cem() minimizes: the view-weighted mean l1 distance between those features and the
-                          goal features (lower is better)
+                          goal features (lower is better), patch-weighted when PLAN_PATCH_POW is set
     problem.domain        the set each step's translation is searched in (action_domain); problem.box and
                           problem.maxnorm are the same set as project() takes it
     problem.kw            the client's keyword arguments of the call (samples, cem_steps, robot_init_std, ...)
@@ -89,25 +89,58 @@ def rollout_features(wm_state, actions, step_func, device, use_cache, repeat=1, 
     return torch.cat(outs)
 
 
-class Scorer:
-    """J (l1) for one planning problem, as cem() scores its samples, and the scaled residual of the l2 cost."""
+def patch_weights(wm_state, goal_features, q):
+    """Patch weighting (PLAN_PATCH_POW=q): weight each patch by how much it must change from the episode's first
+    observation o_0 to the goal g, w_vp = d_vp^q / mean_p d_vp^q with d_vp = mean_c |g - o_0|, so the mean weight is 1
+    in each view and J keeps its scale. On ObjectPush the arm's patches, the same at the start and in the goal (the
+    goal image shows the arm at its start pose), lose their weight and the object's gain it; where the arm itself
+    must move (Reach), its patches keep theirs. Returns [V, P]."""
+    g = goal_features[:, 0].float()  # [1, V, H, W, C]
+    o = wm_state.features[:, -1].float().to(g.device)  # the latest observation's features, [1, V, H, W, C]
+    d = (g - o).abs().mean(-1).flatten(2)[0] ** q  # [V, P]
+    return d / d.mean(-1, keepdim=True).clamp_min(1e-12)
 
-    def __init__(self, goal_features, view_weights, device):
+
+def patch_l1(patch_w, goal_features):
+    """cem()'s objective with patch weighting: Scorer's weighted l1, per view, as mpc_utils.l1 returns it."""
+    D = goal_features.flatten(3, 5).shape[-1]
+    w = patch_w.float().repeat_interleave(D // patch_w.shape[1], dim=1)[None, None]  # [1, 1, V, D]
+
+    def objective(goal, state):  # cem() calls objective(goal [1, 1, V, D], state [samples, 1, V, D])
+        return -(torch.abs(goal - state) * w.to(state.device)).mean(-1)
+
+    return objective
+
+
+class Scorer:
+    """J (l1) for one planning problem, as cem() scores its samples, and the scaled residual of the l2 cost. patch_w
+    [V, P]: per-patch weights (patch_weights), applied to every channel of a patch in J, J2, the sims and the
+    residual; None: unweighted."""
+
+    def __init__(self, goal_features, view_weights, device, patch_w=None):
         self.embed_dim = int(goal_features.shape[-1]) if goal_features.ndim >= 6 else 1
         self.goal = goal_features.flatten(3, 5)[:, 0].float().to(device)  # [1, V, D]
         V, D = self.goal.shape[1:]
         w = torch.full((V,), 1.0 / V) if view_weights is None else torch.tensor(view_weights, dtype=torch.float32)
         self.w = w.to(device)
         self.s = (self.w / D).sqrt()[None, :, None]  # residual scale, so that ||r||^2 = sum_v w_v mean (f - g)^2
+        self.pw = None
+        if patch_w is not None:  # features are flattened (H, W, C), so each patch is C consecutive entries
+            self.pw = patch_w.float().to(device).repeat_interleave(D // patch_w.shape[1], dim=1)[None]  # [1, V, D]
+            self.s = self.s * self.pw.sqrt()
+
+    def _err(self, F, f):  # f(F - g) per entry, patch-weighted
+        e = f(F - self.goal)
+        return e if self.pw is None else e * self.pw
 
     def J(self, F):  # [N]
-        return ((F - self.goal).abs().mean(-1) * self.w).sum(-1)
+        return (self._err(F, torch.abs).mean(-1) * self.w).sum(-1)
 
     def J2(self, F):  # [N], the squared-error counterpart of J (the gradient planners' PLAN_LOSS=l2)
-        return ((F - self.goal).square().mean(-1) * self.w).sum(-1)
+        return (self._err(F, torch.square).mean(-1) * self.w).sum(-1)
 
     def per_view_sims(self, F):  # [N, V], what cem() returns as rewards (higher is better)
-        return -(F - self.goal).abs().mean(-1)
+        return -self._err(F, torch.abs).mean(-1)
 
     def residual(self, F):  # [N, V*D]; ||r||^2 = the l2 cost
         return ((F - self.goal) * self.s).flatten(1)
@@ -296,7 +329,7 @@ class Problem:
     """one planning call: start state, goal, how to roll actions out, and the action domain (see the docstring)."""
 
     def __init__(self, wm_state, goal_features, view_weights, step_func, device, use_cache, maxnorm, repeat,
-                 embodiment=None, kw=None, world_model=None):
+                 embodiment=None, kw=None, world_model=None, patch_w=None):
         self.wm_state, self.step_func, self.device, self.use_cache = wm_state, step_func, device, use_cache
         self.repeat, self.kw, self.world_model = repeat, kw or {}, world_model
         if embodiment is None:
@@ -307,7 +340,7 @@ class Problem:
             self.box, self.maxnorm = self.domain.radius, maxnorm
         else:
             self.box = self.maxnorm = self.domain.radius
-        self.score = Scorer(goal_features, view_weights, device)
+        self.score = Scorer(goal_features, view_weights, device, patch_w)
 
     def features(self, X, count=True, every=False):  # X [N, R, 3]
         return rollout_features(self.wm_state, to_actions(X), self.step_func, self.device, self.use_cache,
@@ -326,13 +359,14 @@ def check_call(goal_features, kw):
         raise NotImplementedError("the planners here minimize J, the l1 objective (the client's --objective l1)")
 
 
-def make_problem(world_model, wm_state, goal_features, kw):
-    """The Problem of a call with cem()'s arguments; problem.R is its horizon."""
+def make_problem(world_model, wm_state, goal_features, kw, patch_w=None):
+    """The Problem of a call with cem()'s arguments and the episode's patch weights (None: off); problem.R is its
+    horizon."""
     if not kw.get("translation_only", True) or kw.get("use_gripper", False):
         raise NotImplementedError("the planners here search translation only (the client's --translation_only)")
     step_func = kw.get("step_func") or world_model.step
     problem = Problem(wm_state, goal_features, kw.get("view_weights"), step_func, kw.get("device", "cuda"),
                       kw.get("use_cache", True), kw.get("maxnorm", 0.05), kw.get("action_repeat", 1),
-                      kw=kw, world_model=world_model)
+                      kw=kw, world_model=world_model, patch_w=patch_w)
     problem.R = horizon(kw)
     return problem

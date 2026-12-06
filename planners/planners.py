@@ -38,6 +38,9 @@ Environment variables shared by all planners but cem:
                       (default 0, off)
     PLAN_LOG          one JSON line per planning call (set by run_task.sh)
     PLAN_SEED_OFFSET  k (default 0): a different random draw on the same setup
+    PLAN_PATCH_POW    q > 0: patch weighting, for cem too. The cost weights each patch by how much it must change
+                      from the episode's first observation to the goal, to the power q (core.patch_weights; the
+                      presets use 4). 0 (default): off. Not for the ray_gn.py planners, which build their own cost
     EMBODIMENT        embodiment id (exported by run_task.sh)
 Per planner:
     MPPI_SAMPLES, MPPI_ITERS, MPPI_SIGMA, MPPI_DECAY, MPPI_TEMP           mppi
@@ -103,12 +106,14 @@ PLANNERS = {
 }
 
 
-def solve(name, world_model, wm_state, goal_features, **kw):
+def solve(name, world_model, wm_state, goal_features, patch_w=None, **kw):
     """One planning call of PLANNERS[name], with cem()'s arguments and return value (rewards, means, stds): one entry
     of each, the plan's per-view similarity, the plan [R, 7] and zeros. sims is computed here by one rollout of the
-    plan (not counted) if the planner did not return it."""
+    plan (not counted) if the planner did not return it. patch_w: the episode's patch weights (None: off)."""
     core.check_call(goal_features, kw)
-    problem = core.make_problem(world_model, wm_state, goal_features, kw)
+    if patch_w is not None and PLANNERS[name].__module__ == ray_gn.__name__:
+        raise NotImplementedError(f"PLAN_PATCH_POW: {name} builds its own cost, without patch weights")
+    problem = core.make_problem(world_model, wm_state, goal_features, kw, patch_w)
     x0 = core.previous_plan(kw.get("prev_actions"), problem.R, problem.device)
     with core.fp32():
         x, sims = PLANNERS[name](problem, x0)
@@ -141,6 +146,7 @@ def make_planner(name):
     if name != "cem" and name not in PLANNERS:
         raise KeyError(f"PLANNER={name}: one of cem, {', '.join(PLANNERS)}")
     calls, episode = [0], [-1]
+    patch_w = [None]  # PLAN_PATCH_POW > 0: the current episode's patch weights [V, P], from its first call
     task_dir = os.environ.get("TASK_DIR")
     seeds = [int(f[2:-5]) for f in sorted(os.listdir(task_dir)) if f.endswith(".json")] if task_dir else None
 
@@ -148,6 +154,17 @@ def make_planner(name):
         step = kw.get("global_step", 0)  # 0 at the first call of every episode
         episode[0] += step == 0
         seed = seeds[episode[0]] if seeds and episode[0] < len(seeds) else None  # bookkeeping must never raise
+        q = core.env("PLAN_PATCH_POW", 0.0)
+        if q > 0 and (step == 0 or patch_w[0] is None):
+            patch_w[0] = core.patch_weights(wm_state, goal_features, q)  # kept for the whole episode
+            log = os.environ.get("PLAN_LOG")
+            if log:  # one [V, P] array per setup, for inspection
+                try:
+                    np.save(os.path.join(os.path.dirname(log), f"patch_w_seed{seed}.npy"), patch_w[0].cpu().numpy())
+                except OSError as e:
+                    print(f"[planners] could not save the patch weights: {e!r}")
+        if patch_w[0] is not None and name == "cem":
+            kw = dict(kw, objective=core.patch_l1(patch_w[0], goal_features))
         rng_seed = None if seed is None else 1000 * seed + step + 1_000_000 * core.env("PLAN_SEED_OFFSET", 0)
         if rng_seed is not None:  # cem() samples from the global generators (np.random, torch.randn)
             random.seed(rng_seed)
@@ -165,7 +182,7 @@ def make_planner(name):
         if name == "cem":
             rewards, means, stds = _cem(world_model, wm_state, goal_features, **kw)
         else:
-            rewards, means, stds = solve(name, world_model, wm_state, goal_features, **kw)
+            rewards, means, stds = solve(name, world_model, wm_state, goal_features, patch_w=patch_w[0], **kw)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
             mem_peak = torch.cuda.max_memory_allocated()
@@ -176,7 +193,7 @@ def make_planner(name):
             rollouts = kw["cem_steps"] * kw["samples"] * kw.get("num_batches", 1) * kw.get("world_size", 1)
         else:
             rollouts = core.ROLLOUTS
-        problem = core.make_problem(world_model, wm_state, goal_features, kw)
+        problem = core.make_problem(world_model, wm_state, goal_features, kw, patch_w[0])
         x = means[-1][: problem.R, :3].to(problem.device)
         # J after each step of the executed plan, from one rollout (not counted); J_exec is the last one
         Fs = problem.features(x[None], count=False, every=True)  # [1, V, R*D]
