@@ -14,6 +14,7 @@ preset() {
     *) echo "unknown task $2" >&2; return 1 ;;
   esac
   [ "$1" != cmaes ] || chunk=8
+  case ${SIZE:-} in 1b|2b|4b) chunk=4 ;; 8b) chunk=2 ;; esac  # 1B to 8B: fit a 48 GB GPU
   export PLAN_CHUNK=${PLAN_CHUNK:-$chunk}
   case $1 in
     cem1024)   export PLANNER=cem SAMPLES=16 NUM_BATCHES=64 CEM_ITERS=15 STEP_CEM=10 CUTOFF=20 ;;  # the paper's CEM
