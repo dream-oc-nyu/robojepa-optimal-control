@@ -32,7 +32,10 @@ preset() {
     gn_smooth_s0.07) export PLANNER=gn GN_ITERS=10 GN_SIGMA=0.07 GN_SAMPLES=32 GN_SIGMA_DECAY=0.7 ;;  # sigma ~ 2/3 of the 0.10 ball
     adam)      export PLANNER=adam ;;   # run_task.sh's defaults
     lbfgs)     export PLANNER=lbfgs ;;  # run_task.sh's defaults
-    ray_gn)    export PLANNER=gn_fd ;;  # run_task.sh's defaults
+    ray_gn)    export PLANNER=gn_fd  # reach/objreach: run_task.sh's defaults (central, 0.02, 6 iterations)
+               case $2 in  # obstacle/push (H=5): the README's settings, as run_h200_scaleup.sh runs them
+                 obstacle|push) export PLAN_FD_MODE=forward PLAN_FD_STEP=0.03 PLAN_GN_ITERS=4 PLAN_MAX_ROLLOUTS=140 ;;
+               esac ;;
     *) echo "unknown preset $1" >&2; return 1 ;;
   esac
 }
