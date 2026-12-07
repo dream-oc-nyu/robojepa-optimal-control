@@ -41,6 +41,18 @@ ROLLOUTS = 0  # predictor rollouts spent by the planners in the current call
 TRACE = []  # (rollouts so far, J) after each iteration of the current call
 BACKWARDS = 0  # of them, rollouts also differentiated (a backward pass costs about two forward ones)
 EXTRA = {}  # planner-specific numbers for the current call's PLAN_LOG line
+TR_RADIUS = None  # PLAN_TR=1: this call's trust radius (planners.Feedback); every Problem's domain is cut to it
+BEST = []  # PLAN_BUDGET > 0: [J, plan [R, 3]] of the best plan any counted rollout of the call has scored
+
+
+class BudgetExhausted(Exception):
+    """PLAN_BUDGET: the next batch of rollouts would exceed the call's budget (solve() then returns BEST)."""
+
+
+def budget():
+    """PLAN_BUDGET: the most equivalent forward passes (rollouts + 2 x backward passes) one planning call of the
+    planners here may spend (0, default: no cap). Not for cem, whose rollouts its preset fixes."""
+    return env("PLAN_BUDGET", 0)
 
 
 def env(name, default):
@@ -335,6 +347,11 @@ class Problem:
         if embodiment is None:
             embodiment = detect_embodiment_id(world_model, wm_state, kw)
         self.domain = action_domain(maxnorm, repeat, embodiment)
+        self.full_radius = self.domain.radius  # before the trust radius: the largest radius PLAN_TR may grow to
+        if TR_RADIUS is not None and TR_RADIUS < self.domain.radius:  # the same kind of set, smaller
+            d = self.domain
+            self.domain = ActionDomain(kind=d.kind, radius=TR_RADIUS, box=TR_RADIUS if d.is_box else 0.0,
+                                       maxnorm=d.maxnorm, embodiment_id=d.embodiment_id)
         # the domain as project() takes it: the box intersected with cem()'s ball, or the ball alone
         if self.domain.is_box:
             self.box, self.maxnorm = self.domain.radius, maxnorm
@@ -343,8 +360,23 @@ class Problem:
         self.score = Scorer(goal_features, view_weights, device, patch_w)
 
     def features(self, X, count=True, every=False):  # X [N, R, 3]
-        return rollout_features(self.wm_state, to_actions(X), self.step_func, self.device, self.use_cache,
-                                self.repeat, count, every)
+        """PLAN_BUDGET > 0: a counted batch that would take the call past its budget raises BudgetExhausted instead of
+        running, and every counted batch's best plan is kept in BEST (the planner's own choice still decides when the
+        budget is not hit). The check sees backward passes counted so far, so adam / lbfgs can overrun by the backward
+        passes of their last batch."""
+        cap = budget() if count else 0
+        if cap > 0 and ROLLOUTS + 2 * BACKWARDS + len(X) > cap:
+            raise BudgetExhausted
+        F = rollout_features(self.wm_state, to_actions(X), self.step_func, self.device, self.use_cache,
+                             self.repeat, count, every)
+        if cap > 0:
+            with torch.no_grad():
+                D = self.score.goal.shape[-1]
+                J = self.score.J(F[..., -D:].detach().float())  # the last step's features (every=True: all steps)
+                i = int(J.argmin())
+                if not BEST or J[i].item() < BEST[0]:
+                    BEST[:] = [J[i].item(), X[i].detach().float().cpu()]
+        return F
 
 
 def horizon(kw):

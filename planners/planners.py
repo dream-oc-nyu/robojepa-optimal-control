@@ -38,10 +38,26 @@ Environment variables shared by all planners but cem:
                       (default 0, off)
     PLAN_LOG          one JSON line per planning call (set by run_task.sh)
     PLAN_SEED_OFFSET  k (default 0): a different random draw on the same setup
+    PLAN_BUDGET       n > 0: at most n equivalent forward passes (rollouts + 2 x backward passes) per planning call;
+                      at the cap the planner stops and the best plan scored so far is executed (budget_stop in
+                      PLAN_LOG). 0 (default): no cap. Not for cem (its preset fixes its rollouts). See core.Problem
     PLAN_PATCH_POW    q > 0: patch weighting, for cem too. The cost weights each patch by how much it must change
                       from the episode's first observation to the goal, to the power q (core.patch_weights; the
                       presets use 4). 0 (default): off. Not for the ray_gn.py planners, which build their own cost
     EMBODIMENT        embodiment id (exported by run_task.sh)
+Execution feedback, every planner including cem (Feedback):
+    PLAN_RHO          1: log rho, realized over predicted decrease of J for each executed step (2 rollouts per call);
+                      0 (default): off. PLAN_TR=1 turns it on
+    PLAN_RHO_VIEW_W   the view weights of rho, e.g. "1,0" (default: side camera only on ObstacleReach and ObjectPush,
+                      the cost's weights elsewhere)
+    PLAN_RHO_MIN_DJ   rho is undefined (null) when the predicted decrease is at most this (default 1e-5)
+    PLAN_TR           1: a trust radius from rho cuts each call's search set (default 0: actions unchanged)
+    PLAN_TR_R0        initial radius per episode, m (default 0.05)
+    PLAN_TR_MIN       smallest radius, m (default 0.005); the largest is the search set's own radius
+    PLAN_TR_ETA1, PLAN_TR_ETA2   shrink below ETA1 (default 0.25), grow above ETA2 (default 0.75) if the step was at
+                      the boundary (>= 0.9 radius)
+    PLAN_TR_SHRINK, PLAN_TR_GROW  factors (default 0.5, 2)
+    PLAN_TR_STD       1 (default): cem's robot_init_std scaled by radius / maxnorm
 Per planner:
     MPPI_SAMPLES, MPPI_ITERS, MPPI_SIGMA, MPPI_DECAY, MPPI_TEMP           mppi
     CMA_SAMPLES, CMA_ITERS, CMA_SIGMA                                    cmaes
@@ -115,14 +131,132 @@ def solve(name, world_model, wm_state, goal_features, patch_w=None, **kw):
         raise NotImplementedError(f"PLAN_PATCH_POW: {name} builds its own cost, without patch weights")
     problem = core.make_problem(world_model, wm_state, goal_features, kw, patch_w)
     x0 = core.previous_plan(kw.get("prev_actions"), problem.R, problem.device)
+    core.BEST[:] = []
     with core.fp32():
-        x, sims = PLANNERS[name](problem, x0)
+        try:
+            x, sims = PLANNERS[name](problem, x0)
+        except core.BudgetExhausted:  # PLAN_BUDGET reached: the best plan scored so far (the start if none was)
+            x = core.BEST[1].to(problem.device) if core.BEST else problem.domain.project_torch(x0)
+            sims = None
+            core.EXTRA["budget_stop"] = True
         if sims is None:
             sims = problem.score.per_view_sims(problem.features(x[None], count=False))[0]
     x, meta = core.apply_face_extend(x, problem.domain)  # also moves x to the CPU
     core.EXTRA.update(meta)
     plan = core.to_actions(x[None])[0]
     return [sims.cpu()], [plan], [torch.zeros_like(plan)]
+
+
+# ── feedback from execution: rho and a trust radius across planning calls ─────────────────────────────
+#
+# After the action of call t-1 is executed, call t compares the realized decrease of J with the one the model
+# predicted for that action:
+#     dJ_real = J(z_{t-1}) - J(z_t)                   z = the encoded observation (wm_state.features[:, -1])
+#     dJ_pred = J(P(z_{t-1}, 0)) - J(P(z_{t-1}, u0))   u0 the executed first step, 0 the zero action
+#     rho     = dJ_real / dJ_pred
+# dJ_pred is measured against the zero action's prediction, not against J(z_{t-1}): predicted and encoded latents
+# differ by an offset that has nothing to do with the action. The two predictions are one batch of 2 rollouts
+# (feedback_rollouts in PLAN_LOG, not counted in rollouts).
+#
+# Which views rho uses: PLAN_RHO_VIEW_W ("1,0": side camera only). Unset: side camera only on the unclipped
+# embodiment (3: ObstacleReach, ObjectPush), where the wrist camera's features contract toward any goal as the arm
+# moves (the probes' Probe B), which would lower the encoded J too and make rho look good without progress; the cost's
+# own view weights elsewhere. Every line also logs both decreases per view (dJ_real_views_prev, dJ_pred_views), so
+# rho can be recomputed with other weights afterwards (summarize.py rho).
+#
+# PLAN_TR=1 turns rho into a trust radius Delta: per episode, Delta starts at PLAN_TR_R0 and after every step
+#     rho < ETA1                                -> Delta * SHRINK
+#     rho > ETA2 and u0 at the boundary (>= 0.9 Delta, in the domain's norm)  -> Delta * GROW
+#     otherwise, or rho undefined                -> Delta
+# within [PLAN_TR_MIN, the full radius of the search set]. rho is undefined when dJ_pred <= PLAN_RHO_MIN_DJ: the model
+# predicted no progress for u0, so the ratio says nothing about its step-length error (hold, don't shrink).
+# Every planner but cem searches its domain (core.action_domain) cut to Delta, the same kind of set (box or ball)
+# with a smaller radius (core.TR_RADIUS); cem gets maxnorm = Delta, its std scaled with Delta and its warm start
+# projected into the ball.
+
+
+class Feedback:
+    """Per-episode state of the rho measurement and the trust radius."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.prev = None  # the previous call: its per-view J of the encoded observation, dJ_pred, |u0| and Delta
+        self.radius = None
+
+    @staticmethod
+    def rho_weights(problem):
+        """the view weights rho is computed with (see above)."""
+        raw = os.environ.get("PLAN_RHO_VIEW_W", "").strip()
+        if raw:
+            w = torch.tensor([float(v) for v in raw.split(",")], dtype=torch.float32)
+        elif problem.domain.embodiment_id == 3 and problem.score.w.numel() > 1:
+            w = torch.zeros(problem.score.w.numel())
+            w[0] = 1.0
+        else:
+            return problem.score.w.cpu()
+        return w / w.sum()
+
+    @staticmethod
+    def encoded_views(problem, wm_state):
+        """per-view J of the latest encoded observation [V]; None if the state carries no observation features"""
+        z = core.extract_obs_features(wm_state, problem.device)  # [1, V, D]
+        return None if z is None else -problem.score.per_view_sims(z)[0].cpu()
+
+    @staticmethod
+    def predicted_views(problem, u0):
+        """per-view J(P(z, 0)) - J(P(z, u0)) [V], one batch of 2 one-step rollouts (not counted in rollouts)."""
+        X = torch.stack([torch.zeros_like(u0), u0])[:, None]  # [2, 1, 3]
+        J = -problem.score.per_view_sims(problem.features(X, count=False)).cpu()  # [2, V]
+        return J[0] - J[1]
+
+    def before(self, J_views, w, full_radius, kind):
+        """rho of the previous step and, with PLAN_TR=1, this call's radius. Returns the log fields."""
+        rec = dict(J_obs=float((J_views * w).sum()), J_obs_views=J_views.tolist(), rho_view_w=w.tolist())
+        rho = None
+        if self.prev is not None:
+            dJ_real_v = self.prev["J_views"] - J_views
+            dJ_real, dJ_pred = float((dJ_real_v * w).sum()), float((self.prev["dJ_pred_v"] * w).sum())
+            rec.update(dJ_real_prev=dJ_real, dJ_pred_prev=dJ_pred, dJ_real_views_prev=dJ_real_v.tolist())
+            if dJ_pred > core.env("PLAN_RHO_MIN_DJ", 1e-5):
+                rho = dJ_real / dJ_pred
+        rec["rho"] = rho
+        if core.env("PLAN_TR", 0):
+            hi = full_radius
+            lo = min(core.env("PLAN_TR_MIN", 0.005), hi)
+            if self.radius is None:
+                self.radius = core.env("PLAN_TR_R0", 0.05)
+            elif rho is not None:
+                if rho < core.env("PLAN_TR_ETA1", 0.25):
+                    self.radius *= core.env("PLAN_TR_SHRINK", 0.5)
+                elif rho > core.env("PLAN_TR_ETA2", 0.75) and self.prev["u0_norm"] >= 0.9 * self.prev["radius"]:
+                    self.radius *= core.env("PLAN_TR_GROW", 2.0)
+            self.radius = min(max(self.radius, lo), hi)
+            rec.update(tr_radius=self.radius, tr_kind=kind)
+        return rec
+
+    def after(self, J_views, dJ_pred_v, u0, kind, w):
+        """remember this call for the next one's rho. Returns the log fields."""
+        u0_norm = u0.abs().max().item() if kind == "box" else u0.norm().item()
+        self.prev = dict(J_views=J_views, dJ_pred_v=dJ_pred_v, u0_norm=u0_norm, radius=self.radius)
+        return dict(dJ_pred=float((dJ_pred_v * w).sum()), dJ_pred_views=dJ_pred_v.tolist(), feedback_rollouts=2)
+
+
+def _cem_in_radius(kw, radius):
+    """cem()'s arguments inside the trust ball: maxnorm, its sampling std scaled with it (PLAN_TR_STD=1, default) and
+    its warm start projected into it (a copy: the client keeps its own)."""
+    hi = float(kw.get("maxnorm", 0.3))
+    kw = dict(kw, maxnorm=radius)
+    if core.env("PLAN_TR_STD", 1) and "robot_init_std" in kw:
+        kw["robot_init_std"] = float(kw["robot_init_std"]) * radius / hi
+    prev = kw.get("prev_actions")
+    if prev is not None and len(prev):
+        prev = prev.clone()
+        n = prev[:, :3].norm(dim=-1, keepdim=True).clamp(min=1e-12)
+        prev[:, :3] = prev[:, :3] * (radius / n).clamp(max=1.0)
+        kw["prev_actions"] = prev
+    return kw
 
 
 # ── the wrapper run_client.py installs as mpc_utils.cem ───────────────────────────────────────────────
@@ -146,6 +280,7 @@ def make_planner(name):
     if name != "cem" and name not in PLANNERS:
         raise KeyError(f"PLANNER={name}: one of cem, {', '.join(PLANNERS)}")
     calls, episode = [0], [-1]
+    fb = Feedback()
     patch_w = [None]  # PLAN_PATCH_POW > 0: the current episode's patch weights [V, P], from its first call
     task_dir = os.environ.get("TASK_DIR")
     seeds = [int(f[2:-5]) for f in sorted(os.listdir(task_dir)) if f.endswith(".json")] if task_dir else None
@@ -172,6 +307,30 @@ def make_planner(name):
             torch.manual_seed(rng_seed)  # CUDA generators too
         core.ROLLOUTS, core.BACKWARDS, core.TRACE[:] = 0, 0, []
         core.EXTRA.clear()
+        # execution feedback (Feedback): rho of the previous step and, with PLAN_TR=1, this call's search radius
+        tr = bool(core.env("PLAN_TR", 0))
+        feedback = (core.env("PLAN_RHO", 0) or tr) and not isinstance(goal_features, dict)
+        if step == 0:
+            fb.reset()
+        fb_rec, fb_ctx = {}, None
+        if feedback:
+            try:
+                fp = core.make_problem(world_model, wm_state, goal_features, kw, patch_w[0])  # the full domain
+                kind = "ball" if name == "cem" else fp.domain.kind
+                full = float(kw.get("maxnorm", 0.3)) if name == "cem" else fp.full_radius
+                w = Feedback.rho_weights(fp)
+                J_views = Feedback.encoded_views(fp, wm_state)
+                if J_views is not None:
+                    fb_rec = fb.before(J_views, w, full, kind)
+                    fb_ctx = (fp, J_views, kind, w)
+            except Exception as e:  # bookkeeping must never end an episode
+                print(f"[planners] execution feedback failed: {e!r}")
+                fb.reset()
+            if tr and fb.radius is not None:
+                if name == "cem":
+                    kw = _cem_in_radius(kw, fb.radius)
+                else:
+                    core.TR_RADIUS = fb.radius
         if torch.cuda.is_available():
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
@@ -179,10 +338,13 @@ def make_planner(name):
         else:
             mem_start = 0
         t = time.time()
-        if name == "cem":
-            rewards, means, stds = _cem(world_model, wm_state, goal_features, **kw)
-        else:
-            rewards, means, stds = solve(name, world_model, wm_state, goal_features, patch_w=patch_w[0], **kw)
+        try:
+            if name == "cem":
+                rewards, means, stds = _cem(world_model, wm_state, goal_features, **kw)
+            else:
+                rewards, means, stds = solve(name, world_model, wm_state, goal_features, patch_w=patch_w[0], **kw)
+        finally:
+            core.TR_RADIUS = None
         if torch.cuda.is_available():
             torch.cuda.synchronize()
             mem_peak = torch.cuda.max_memory_allocated()
@@ -204,6 +366,13 @@ def make_planner(name):
                    gpu_mem_start_gb=round(mem_start / 1e9, 3), gpu_mem_peak_gb=round(mem_peak / 1e9, 3),
                    J_exec=J_steps[-1], J_steps=J_steps, action=x.flatten().tolist(), trace=list(core.TRACE))
         rec.update(core.EXTRA)  # adam, lbfgs and the ray_gn.py planners keep their own trace there
+        if fb_ctx is not None:
+            fp, J_views, kind, w = fb_ctx
+            try:
+                rec.update(fb_rec, **fb.after(J_views, Feedback.predicted_views(fp, x[0]), x[0].cpu(), kind, w))
+            except Exception as e:
+                print(f"[planners] execution feedback failed: {e!r}")
+                fb.reset()
         if name == "cem":
             # cem() returns, per iteration, the per-view reward averaged over its elites (higher is better): the trace
             # the other planners log, (rollouts so far, J)

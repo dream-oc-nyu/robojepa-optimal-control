@@ -1,6 +1,8 @@
 """Markdown tables from run folders written by scripts/run_task.sh (OUT/<task>/<tag>/). Needs only numpy.
 
     python planners/summarize.py closed <OUT/<task>> [tag ...]               one row per run folder
+    python planners/summarize.py rho <OUT/<task>> [tag ...]                  execution feedback, one row per folder
+    python planners/summarize.py compute <OUT/<task>> [tag ...]              score against compute, across sizes
 
 A tag "a+b" pools run folders a and b into one row (one configuration split over several jobs); a setup both hold
 counts once if it is the same episode, and stops the script if not. The score is the
@@ -12,6 +14,25 @@ Rollouts count every predictor rollout; backward passes count those of them that
 lbfgs), each costing about two more. A setup run again in the same folder appends to plan_log.jsonl and overwrites
 its episode file; only its last run's planning calls are counted. Episode wall time runs from the start of the first
 planning call to the end of the last one: planning, env steps and encoding (logs before t_start was added: -).
+
+`compute` puts runs of different predictor sizes on one compute axis. A rollout of a bigger predictor costs more, so
+rollouts alone favour the big models. Every run uses the same encoder, images, tokens, horizon and action repeat for a
+given task, so a rollout's FLOPs scale with the predictor's parameter count: the column "compute" is the episode's
+equivalent forward passes (rollouts + 2 x backward passes + the execution-feedback rollouts) x params / 300M, in
+"300M-rollouts". It is comparable within a task, not across tasks (other horizons). The size comes from the run's
+config.txt (size=...); the parameter counts are the checkpoints' nominal sizes (PARAMS below; override with
+PRED_PARAMS="1b=1.1e9,8b=7.6e9" when you have the exact counts). Planning GPU-seconds are listed too: they include what
+FLOPs miss (small batches, backward passes, fp16 or fp32) but depend on the GPU, PLAN_CHUNK and precision, so compare
+them only between runs on the same GPU type. With CSV=<path> the rows are also written there, for plotting.
+
+`rho` asks whether the execution feedback (planners.Feedback) tracks physical progress. The plan-log line of call t
+holds rho, dJ_real_prev and dJ_pred_prev of the step executed at call t-1; that step's physical decrease is
+d_{t-2} - d_{t-1} from the episode's distances (d_{-1} = d_0, recovered from r = 1 - d / d_0 when 0 < r < 1). It is
+"no progress" when that decrease is at most 1 mm (PROGRESS_EPS, metres). Columns: steps with a defined rho, median
+rho, the share of rho < 0, the share of no-progress steps among rho < ETA1 (PLAN_TR_ETA1, default 0.25) and among
+rho >= ETA1 (the first should be clearly higher if rho is a usable signal), Spearman correlations of the realized and
+of the predicted decrease of J with the physical decrease, and the mean trust radius (PLAN_TR=1 runs). A setup whose
+number of distances differs from its number of planning calls cannot be aligned and is left out (counted).
 """
 
 import glob
@@ -53,7 +74,8 @@ def per_seed(root, tag):
             calls = [c for c in log if c.get("seed") == seed]
             starts = [i for i, c in enumerate(calls) if c.get("global_step") == 0]
             calls = calls[starts[-1]:] if starts else calls  # the last run, the one the episode file holds
-            out[seed] = dict(score=r[-1] if final else r.mean(), dT=100 * z[k + "distance_to_goal"][-1], calls=calls)
+            out[seed] = dict(score=r[-1] if final else r.mean(), dT=100 * z[k + "distance_to_goal"][-1], calls=calls,
+                             dist=np.asarray(z[k + "distance_to_goal"], dtype=float), reward=np.asarray(r, dtype=float))
     return out
 
 
@@ -81,7 +103,130 @@ def closed(root, tags):
               f"{ms([r['score'] for r in runs.values()])} |")
 
 
+PARAMS = {"22m": 22e6, "50m": 50e6, "100m": 100e6, "300m": 300e6, "1b": 1e9, "2b": 2e9, "4b": 4e9, "8b": 8e9}
+
+
+def run_size(root, tag):
+    """the predictor size of run folder tag (its first folder when pooled), from the last size= in its config.txt"""
+    p = os.path.join(root, tag.split("+")[0], "config.txt")
+    size = None
+    if os.path.exists(p):
+        for line in open(p):
+            for word in line.split():
+                if word.startswith("size="):
+                    size = word[5:].lower()
+    return size
+
+
+def params_of(size):
+    table = dict(PARAMS)
+    for item in filter(None, os.environ.get("PRED_PARAMS", "").split(",")):
+        k, v = item.split("=")
+        table[k.strip().lower()] = float(v)
+    return table.get(size)
+
+
+def compute(root, tags):
+    tags = tags or sorted(os.path.basename(d) for d in glob.glob(os.path.join(root, "*")) if os.path.isdir(d))
+    score = "final reward" if os.environ.get("METRIC") == "final" else "NCR"
+    print(f"| Run | Size | Setups | Eq. forward / episode | Compute / episode (300M-rollouts) "
+          f"| Planning GPU-s / episode | d_T (cm) | {score} (mean +- s.e.) |")
+    print("|---|---|---|---|---|---|---|---|")
+    rows = []
+    for tag in tags:
+        runs = per_seed(root, tag)
+        calls = [r["calls"] for r in runs.values() if r["calls"]]
+        if not calls:
+            continue
+        size = run_size(root, tag)
+        p = params_of(size)
+        eq = np.array([sum(c["rollouts"] + 2 * c.get("backwards", 0) + c.get("feedback_rollouts", 0) for c in ep)
+                       for ep in calls], dtype=float)
+        secs = np.array([sum(c["seconds"] for c in ep) for ep in calls], dtype=float)
+        sc = np.array([r["score"] for r in runs.values()], dtype=float)
+        se = sc.std(ddof=1) / np.sqrt(len(sc)) if len(sc) > 1 else float("nan")
+        comp = eq * p / 300e6 if p else None
+        rows.append(dict(tag=tag, size=size or "", params=p or "", setups=len(runs), eq_fwd=eq.mean(),
+                         compute_300m=comp.mean() if comp is not None else "", gpu_s=secs.mean(),
+                         dT_cm=np.mean([r["dT"] for r in runs.values()]), score=sc.mean(), score_se=se))
+        print(f"| `{tag}` | {size or '?'} | {len(runs)} | {eq.mean():,.0f} | "
+              f"{f'{comp.mean():,.0f}' if comp is not None else '- (unknown size)'} | {secs.mean():.0f} | "
+              f"{rows[-1]['dT_cm']:.2f} | {sc.mean():.3f} +- {se:.3f} |")
+    out = os.environ.get("CSV")
+    if out and rows:
+        with open(out, "w") as f:
+            f.write(",".join(rows[0]) + "\n")
+            for r in rows:
+                f.write(",".join(str(v) for v in r.values()) + "\n")
+        print(f"\n{len(rows)} rows written to {out}")
+
+
+def rank(v):
+    """ranks, tied values sharing their mean rank"""
+    u, inv = np.unique(v, return_inverse=True)
+    first = np.searchsorted(np.sort(v), u)
+    count = np.bincount(inv)
+    return (first + (count - 1) / 2)[inv]
+
+
+def spearman(x, y):
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    if len(x) < 3:
+        return float("nan")
+    rx, ry = rank(x), rank(y)
+    return float(np.corrcoef(rx, ry)[0, 1]) if rx.std() and ry.std() else float("nan")
+
+
+def feedback_steps(run):
+    """(rho, dJ_real, dJ_pred, physical decrease in m, radius) per executed step of one setup with an aligned log;
+    None if its distances and planning calls don't line up."""
+    calls, d, r = run["calls"], run["dist"], run["reward"]
+    if not calls or len(d) != len(calls) or "dJ_pred" not in calls[0]:
+        return None
+    ok = (r[0] > 0) & (r[0] < 1)
+    d0 = d[0] / (1 - r[0]) if ok else None
+    rows = []
+    for t, c in enumerate(calls[1:], start=1):
+        before = d[t - 2] if t >= 2 else d0
+        if before is None or "dJ_real_prev" not in c:
+            continue
+        rows.append((c.get("rho"), c["dJ_real_prev"], c["dJ_pred_prev"], before - d[t - 1], c.get("tr_radius")))
+    return rows
+
+
+def rho_table(root, tags):
+    tags = tags or sorted(os.path.basename(x) for x in glob.glob(os.path.join(root, "*")) if os.path.isdir(x))
+    eta1, eps = float(os.environ.get("PLAN_TR_ETA1", 0.25)), float(os.environ.get("PROGRESS_EPS", 0.001))
+    print(f"| Run | Setups (unaligned) | Steps with rho | median rho | rho < 0 | no progress, rho < {eta1} "
+          f"| no progress, rho >= {eta1} | Spearman(dJ_real, progress) | Spearman(dJ_pred, progress) | mean radius (cm) |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
+    for tag in tags:
+        runs = per_seed(root, tag)
+        if not runs:
+            continue
+        steps, unaligned = [], 0
+        for run in runs.values():
+            rows = feedback_steps(run)
+            if rows is None:
+                unaligned += 1
+            else:
+                steps += rows
+        rho = np.array([s[0] for s in steps if s[0] is not None], dtype=float)
+        prog_def = np.array([s[3] for s in steps if s[0] is not None], dtype=float)
+        low, high = prog_def[rho < eta1], prog_def[rho >= eta1]
+        share = lambda v: f"{(v <= eps).mean():.2f} (n={len(v)})" if len(v) else "-"
+        radii = [s[4] for s in steps if s[4] is not None]
+        rad = f"{100 * np.mean(radii):.1f}" if radii else "-"
+        print(f"| `{tag}` | {len(runs)} ({unaligned}) | {len(rho)} | {np.median(rho):.2f} | "
+              f"{(rho < 0).mean():.2f} | {share(low)} | {share(high)} | "
+              f"{spearman([s[1] for s in steps], [s[3] for s in steps]):.2f} | "
+              f"{spearman([s[2] for s in steps], [s[3] for s in steps]):.2f} | "
+              f"{rad} |" if len(rho) else
+              f"| `{tag}` | {len(runs)} ({unaligned}) | 0 | - | - | - | - | - | - | - |")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] != "closed":
+    modes = dict(closed=closed, rho=rho_table, compute=compute)
+    if len(sys.argv) < 3 or sys.argv[1] not in modes:
         sys.exit(__doc__)
-    closed(sys.argv[2], sys.argv[3:])
+    modes[sys.argv[1]](sys.argv[2], sys.argv[3:])

@@ -15,9 +15,14 @@ TASKS=${TASKS:-reach objreach obstacle push}
 ENV_SETUP=$(cd "$(dirname "$ENV_SETUP")" && pwd)/$(basename "$ENV_SETUP")
 unset TAG PART SHARD
 
-per_job() {  # fits a 4 h job
+per_job() {  # fits a 4 h job; a budget-ladder preset (<planner>_r<B>) above 128 rollouts per call gets B/128 times fewer
   local var=PER_JOB_$2
   if [ -n "${!var:-}" ]; then echo "${!var}"; return; fi
+  local b=${1##*_r} n
+  if [[ $1 =~ _r[0-9]+$ ]] && [ "$b" -gt 128 ]; then
+    n=$(per_job "${1%_r*}" "$2")
+    n=$(( n * 128 / b )); echo $(( n > 1 ? n : 1 )); return
+  fi
   if [ "$1" = cem1024 ]; then
     case $2 in reach|objreach) echo 6 ;; *) echo 1 ;; esac
   else
@@ -38,7 +43,8 @@ if [ "${CHECK:-0}" = 1 ]; then
   : "${OUT:?ENV_SETUP must export OUT}"
   for preset in $PRESETS; do
     for task in $TASKS; do
-      dirs=$(cd "$OUT/${task}_paper" 2>/dev/null && ls -d ${preset}_${SIZE}_shard*of* 2>/dev/null || true)
+      _TR=; [ "${PLAN_TR:-0}" = 1 ] && _TR=_tr${PLAN_TR_R0:+_r$PLAN_TR_R0}  # as run.sh names trust-radius runs
+      dirs=$(cd "$OUT/${task}_paper" 2>/dev/null && ls -d ${preset}${SEARCH:+_$SEARCH}${_TR}_${SIZE}_shard*of* 2>/dev/null || true)
       done_seeds=$(for d in $dirs; do ls "$OUT/${task}_paper/$d" | sed -n 's/^ep_ts\([0-9]*\)_0\.npz$/\1/p'; done | sort -u)
       missing=$(comm -23 <(setups "$task" | sort -u) <(echo "$done_seeds" | grep . | sort -u) | sort -n)
       total=$(setups "$task" | wc -l)

@@ -22,7 +22,8 @@ if [ -n "${SHARD:-}" ]; then
 fi
 source "$HERE/scripts/presets.sh"
 preset "$PRESET" "$TASK"
-TAG=${TAG:-${PRESET}_${SIZE}${PART:+_$PART}}
+_TR=; [ "${PLAN_TR:-0}" = 1 ] && _TR=_tr${PLAN_TR_R0:+_r$PLAN_TR_R0}  # trust-radius runs (planners.Feedback)
+TAG=${TAG:-${PRESET}${SEARCH:+_$SEARCH}${_TR}_${SIZE}${PART:+_$PART}}
 [ -z "${SHARD:-}" ] || TAG=${TAG}_shard${SHARD_I}of${SHARD_N}
 export TASK PAPER=1 TAG
 export FAST_SERVER_WAIT=${FAST_SERVER_WAIT:-1}  # start as soon as the env server answers, not after 45 s

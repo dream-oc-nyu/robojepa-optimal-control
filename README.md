@@ -32,7 +32,7 @@ planners/
   ray_gn.py          gn_fd (Ray-GN), cem_gn, cem_lbfgs, cem_box, h_gn
   probe_geometry.py  cross-scale geometry & detour probe (Probes A, B, C across 22M->1B)
   run_client.py      runs the official client with the chosen planner (+ Turing GQA SDPA & font fallbacks)
-  summarize.py       tables from run folders (rollouts, backwards, plan_s, in-loop wall_s, J_exec)
+  summarize.py       tables from run folders: closed (score, rollouts, time), rho (execution feedback), compute (sizes)
   compare_runs.py    checks that two runs are the same episodes
   draw_setups.py     random setup seeds
 scripts/
@@ -51,6 +51,7 @@ setups/
 tests/
   test_planners.py   CPU unit tests for Ray-GN, CEM->GN, domain projection & determinism (11 tests)
   test_viz.py        offline visualization & probe plotting tests (3 tests)
+  test_feedback.py   rho, the trust radius and summarize.py compute, on stubs (CPU)
 ```
 
 ## Setup
@@ -166,6 +167,44 @@ CHECK=1 bash scripts/submit_all.sh 300m 300k gn_smooth mppi cem32 # per preset a
   shard runs all its setups again), and the `summarize.py` call that pools all shards
 - One `obstacle` or `push` episode of `cem1024` takes several hours: raise `SBATCH_TIMELIMIT` where the cluster allows
 
+## Compare predictor sizes at equal compute
+
+Is a compute budget better spent on a bigger predictor or on more optimization? Each planner runs at several budgets
+(the ladder) on each predictor size, and `summarize.py compute` puts every run on one compute axis.
+
+**The ladder.** `<planner>_r<B>` spends B rollouts per planning call, for `cem`, `ray_gn` and `gn_smooth`
+(B = 32, 128, 512, 2048, ...; at least 32 and a multiple of 32 above 128):
+
+| Preset | How it spends B |
+|---|---|
+| `cem_r<B>` | 4 iterations of B/4 samples, the top quarter as elites (`cem_r128` is the report's CEM-128) |
+| `ray_gn_r<B>` | Ray-GN with its own cap `PLAN_MAX_ROLLOUTS=B`; it stops earlier once converged |
+| `gn_smooth_r<B>` | smoothed GN until `PLAN_BUDGET=B` (fewer samples per iteration at small B) |
+
+`PLAN_BUDGET=n` caps any planner but `cem` at n equivalent forward passes per call: when the next batch would pass
+it, the planner stops and the best plan scored so far is executed (`budget_stop` in the plan log). `submit_all.sh`
+gives budgets above 128 proportionally fewer setups per job.
+
+**One search set for all.** On `reach` and `objreach`, use `SEARCH=ball` for every run: all planners, `cem` included,
+then search the 0.10 m ball. Without it `cem` searches the 0.3 m ball (the official setting, where the report found
+it overshoots) while the others search the box. Folders carry `_ball`.
+
+```bash
+for s in "300m 300k" "1b 300k" "4b 450k"; do
+  SEARCH=ball TASKS="reach objreach" bash scripts/submit_all.sh $s \
+    cem_r32 cem_r128 cem_r512 cem_r2048 ray_gn_r32 ray_gn_r128 ray_gn_r512 gn_smooth_r128 gn_smooth_r512
+done
+SEARCH=ball TASKS=objreach CHECK=1 bash scripts/submit_all.sh 1b 300k cem_r512   # done/missing, pooled tag string
+METRIC=final CSV=objreach.csv python planners/summarize.py compute $OUT/objreach_paper <pooled tags ...>
+```
+
+**The compute axis.** A rollout of a bigger predictor costs more, so rollouts alone flatter the big models. `compute`
+counts equivalent forward passes (rollouts + 2 x backward passes + feedback rollouts) times the predictor's parameter
+count over 300M, in "300M-rollouts". Within one task the encoder, tokens, horizon and action repeat are the same for
+every size, so this is proportional to predictor FLOPs. It reads each run's size from its `config.txt`; the parameter
+counts are the nominal ones (`PRED_PARAMS="1b=1.1e9,..."` overrides them). Planning GPU-seconds are listed too, but
+compare them only between runs on the same GPU type, precision and `PLAN_CHUNK`.
+
 ## Example: CEM with 1024 samples against 32
 
 The comparison in our preliminary report: ObjectReach, the paper's settings, the 300M predictor, 20 setups.
@@ -213,6 +252,42 @@ smooth; or `l1`. They still choose and report plans by the L1 cost CEM minimizes
 The gradient planners patch two parts of the official rollout while they run: its KV cache stores keys and values
 detached and in place, and its pose update goes through numpy. Both are restored afterwards, and the forward values
 are unchanged. Runs are tagged `<planner>_k<K>_it<iters>`, and `summarize.py` also counts their backward passes.
+
+### Feedback from execution: rho and a trust radius
+
+With `PLAN_RHO=1`, after each executed step, every planner's log line (`cem` included) records how much of the predicted decrease of
+$J$ was realized:
+
+$$
+\rho = \frac{J(z_{t-1}) - J(z_t)}{J(P(z_{t-1}, 0)) - J(P(z_{t-1}, u_0))},
+$$
+
+with $z$ the encoded observations and $u_0$ the executed first step. The predicted decrease is measured against the
+zero action's prediction, because predicted and encoded latents differ by an offset that doesn't depend on the
+action. It is off by default; `PLAN_RHO=1` turns it on (and `PLAN_TR=1` implies it). It costs 2 rollouts per call
+(`feedback_rollouts`, counted by `summarize.py compute`) and doesn't change the actions. Not to be confused with the search-ball radius the report calls $\rho$.
+
+Views: on `obstacle` and `push`, rho uses the side camera only by default, because the wrist camera's features move
+toward any goal as the arm moves (the report's Probe B), which lowers the encoded $J$ too and would make rho look good
+without progress. `PLAN_RHO_VIEW_W=1,0` (or any weights) sets them anywhere. Each line also logs both decreases per
+view (`dJ_real_views_prev`, `dJ_pred_views`), so rho can be recomputed with other weights.
+
+`PLAN_TR=1` turns rho into a trust radius $\Delta$: every planner but `cem` searches its own set (the box or the ball,
+`core.action_domain`) cut to radius $\Delta$, and `cem` gets `maxnorm` $=\Delta$ with its sampling std scaled to it.
+$\Delta$ starts at `PLAN_TR_R0` (5 cm) every episode, halves when $\rho <$ 0.25, doubles when $\rho >$ 0.75 and the
+step reached the boundary, and stays within [`PLAN_TR_MIN`, the set's full radius]. The thresholds and factors are
+environment variables, listed at the top of `planners/planners.py`. Runs are tagged `_tr` (`<preset>_tr_<size>` with
+`run.sh`).
+
+```bash
+PLAN_RHO=1 bash scripts/run.sh obstacle ray_gn 1b 300k   # log rho (same actions, same folder)
+python planners/summarize.py rho $OUT/obstacle_paper     # does rho track physical progress?
+PLAN_TR=1 bash scripts/run.sh obstacle ray_gn 1b 300k     # then: the trust radius on the 1B failure case
+```
+
+`summarize.py rho` lines up each step's $\rho$ with the physical decrease in distance over the same step: how often
+steps with $\rho <$ 0.25 made no progress, compared with steps with $\rho \ge$ 0.25, and the rank correlations of the
+realized and predicted decreases of $J$ with physical progress.
 
 Every planner but `cem` is a function `plan(problem, x0)` that returns the plan and, if it has them, the plan's
 per-view similarities; `solve()` in `planners/planners.py` builds the problem, the start `x0` (the previous plan), the
