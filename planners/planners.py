@@ -19,6 +19,8 @@ Planners (PLANNER=<name>, see PLANNERS), one file per family:
                 a sampled proposal, then refined by gn_fd or L-BFGS                              ray_gn.py
     cem_box     CEM inside the action domain                                                     ray_gn.py
     h_gn        coarse-to-fine switch between a sampled proposal and Gauss-Newton                ray_gn.py
+    grid        the oracle of the one-step tasks: J on a grid over the whole search set, the
+                best point kept (the model's best action up to the grid's resolution)            grid.py
 
 Every planner but cem is a function plan(problem, x0) -> (x, sims) (core.py says what each is), and they share one
 entry, solve(): it builds the problem of the call with its action domain, takes the client's previous plan as x0,
@@ -66,6 +68,7 @@ Per planner:
     GN_STEP           clip (default): the unconstrained step, then projected; qp: the step minimized over the box
     GD_LR, GD_ITERS, GD_EPS                                              gd
     GD_SIGMA, GD_SAMPLES, GD_SIGMA_DECAY                                 gd: gradient from Gaussian smoothing (off at 0)
+    GRID_N, GRID_ZOOMS                                                   grid
     PLAN_K            candidate plans optimized in parallel (default 8 adam/lbfgs, 4 cem_lbfgs)
     PLAN_ITERS        Adam steps (default 20) or L-BFGS iterations (default 10)
     PLAN_LR           step size (default 0.1 Adam, 1.0 L-BFGS)
@@ -92,10 +95,11 @@ import numpy as np
 import torch
 
 if __package__:
-    from . import core, gauss_newton, ray_gn, sampling, shooting
+    from . import core, gauss_newton, grid, ray_gn, sampling, shooting
 else:
     import core
     import gauss_newton
+    import grid
     import ray_gn
     import sampling
     import shooting
@@ -119,6 +123,7 @@ PLANNERS = {
     "cem_lbfgs": ray_gn.plan_cem_lbfgs,
     "cem_box": ray_gn.plan_cem_box,
     "h_gn": ray_gn.plan_h_gn,
+    "grid": grid.plan_grid,
 }
 
 

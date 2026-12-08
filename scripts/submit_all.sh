@@ -18,6 +18,7 @@ unset TAG PART SHARD
 per_job() {  # fits a 4 h job; a budget-ladder preset (<planner>_r<B>) above 128 rollouts per call gets B/128 times fewer
   local var=PER_JOB_$2
   if [ -n "${!var:-}" ]; then echo "${!var}"; return; fi
+  case $1 in grid) per_job cem_r375 "$2"; return ;; grid_fine) per_job cem_r1458 "$2"; return ;; esac  # same rollouts
   local b=${1##*_r} n
   if [[ $1 =~ _r[0-9]+$ ]] && [ "$b" -gt 128 ]; then
     n=$(per_job "${1%_r*}" "$2")

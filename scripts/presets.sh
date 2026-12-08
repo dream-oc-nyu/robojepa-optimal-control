@@ -37,6 +37,14 @@ preset() {
     lbfgs)     export PLANNER=lbfgs ;;  # run_task.sh's defaults
     ray_gn)    export PLANNER=gn_fd ;;  # run_task.sh's defaults
     gn_smooth_patch) export PLANNER=gn GN_ITERS=10 GN_SIGMA=0.20 GN_SAMPLES=32 GN_SIGMA_DECAY=0.7 PLAN_PATCH_POW=4 ;;
+    # the grid oracle (planners/grid.py), reach and objreach only: J's best action up to the grid's resolution
+    grid|grid_fine)
+      case $2 in obstacle|push) echo "$1: one-step tasks only (reach, objreach)" >&2; return 1 ;; esac
+      if [ "$1" = grid ]; then
+        export PLANNER=grid GRID_N=5 GRID_ZOOMS=2  # 3 x 125 = 375 rollouts per call, spacing 5 -> 2.5 -> 1.25 cm
+      else
+        export PLANNER=grid GRID_N=9 GRID_ZOOMS=1  # its check: 2 x 729 = 1458 rollouts, spacing 2.5 -> 0.63 cm
+      fi ;;
     # the budget ladder for compute-matched scaling: <planner>_r<B> spends B rollouts per planning call
     # (32, 128, 512, 2048, ...; B >= 32 and a multiple of 32 above 128)
     cem_r[0-9]*)  # 4 iterations of B/4 samples, top quarter as elites (cem_r128 = cem128)

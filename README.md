@@ -30,9 +30,11 @@ planners/
   gauss_newton.py    gn, gd (derivatives from rollouts: central differences or Gaussian smoothing)
   shooting.py        adam, lbfgs (gradients by backpropagation through the predictor)
   ray_gn.py          gn_fd (Ray-GN), cem_gn, cem_lbfgs, cem_box, h_gn
+  grid.py            grid, the oracle of the one-step tasks (the model's best action, by exhaustive search)
   probe_geometry.py  cross-scale geometry & detour probe (Probes A, B, C across 22M->1B)
   run_client.py      runs the official client with the chosen planner (+ Turing GQA SDPA & font fallbacks)
-  summarize.py       tables from run folders: closed (score, rollouts, time), rho (execution feedback), compute (sizes)
+  summarize.py       tables from run folders: closed (score, rollouts, time), rho (execution feedback), compute (sizes),
+                     oracle (every run against the grid oracle)
   compare_runs.py    checks that two runs are the same episodes
   draw_setups.py     random setup seeds
 scripts/
@@ -205,6 +207,31 @@ every size, so this is proportional to predictor FLOPs. It reads each run's size
 counts are the nominal ones (`PRED_PARAMS="1b=1.1e9,..."` overrides them). Planning GPU-seconds are listed too, but
 compare them only between runs on the same GPU type, precision and `PLAN_CHUNK`.
 
+## How well could the model do? The grid oracle
+
+A planner's score mixes the model (does its cost J point to the goal?) with the optimizer (does it find J's minimum?).
+The `grid` planner takes the optimizer out: on `reach` and `objreach` an action is only 3 numbers, so it scores J on a
+grid over the whole 0.10 m box and executes the best point, to within 1.25 cm (375 rollouts per call, fewer than
+CEM-1024's 15,360). Its score is the model's ceiling with a one-step horizon:
+
+- **oracle - planner**: what a better optimizer could still win. Near 0: the optimizer is not the bottleneck.
+- **1 - oracle**: what only a better model (or a longer horizon) could win.
+
+```bash
+bash scripts/run.sh objreach grid 300m 300k        # the oracle
+bash scripts/run.sh objreach grid_fine 300m 300k   # once, on a few setups: twice as fine, 1458 rollouts per call
+METRIC=final python planners/summarize.py oracle $OUT/objreach_paper grid_300m cem128_300m ray_gn_300m grid_fine_300m
+```
+
+`oracle` pairs each run with the oracle on the setups both ran: both scores, the gap (oracle - run, mean +- s.e.),
+the setups where the run scored higher anyway, the first call's J above the oracle's (every run starts from the same
+state there, so a positive value is the optimizer falling short of J's minimum) and rollouts per call. `grid_fine`
+checks the resolution: if its row matches the oracle (gap near 0, J step 1 near 0), 1.25 cm is fine enough; if its J
+step 1 is clearly negative, the oracle missed lower points, so use `grid_fine` as the oracle. A run that beats the
+oracle on many setups means a lower J did not mean a closer arm there: the cost, not the optimizer, is the issue.
+With `SEARCH=ball`, run the oracle with it too (`grid_ball_300m`), so that every run searches the same set. The
+presets refuse `obstacle` and `push`: their 5-step plans have 15 numbers, too many for a grid.
+
 ## Example: CEM with 1024 samples against 32
 
 The comparison in our preliminary report: ObjectReach, the paper's settings, the 300M predictor, 20 setups.
@@ -238,6 +265,7 @@ Time per setup on one GPU: about 30 min with 1024 samples, a few minutes with 32
 | `cem_lbfgs` | in-domain proposal followed by top-$K$ L-BFGS shooting refinement |
 | `cem_box` | domain-aware CEM respecting the per-step box or $\ell_2$ ball (`PLAN_BOX`) |
 | `h_gn` | coarse-to-fine threshold-switched CEM/GN baseline |
+| `grid` | the oracle of `reach` and `objreach`: J on a `GRID_N`^3 grid over the whole search set (default 5 per axis), then `GRID_ZOOMS` finer grids around the best point (default 2, each halving the spacing); 375 rollouts per call, final spacing 1.25 cm, no random samples. One-step plans only. See "How well could the model do?" |
 
 Key `Ray-GN` / domain settings (see `planners/ray_gn.py` for the full list):
 - `PLAN_BOX=0 PLAN_BALL_R=0.10` (or `0.30`): optimize inside the unclipped $\ell_2$ ball $\rho = 0.10\text{ m}$ (or $0.30\text{ m}$).

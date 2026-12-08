@@ -3,6 +3,7 @@
     python planners/summarize.py closed <OUT/<task>> [tag ...]               one row per run folder
     python planners/summarize.py rho <OUT/<task>> [tag ...]                  execution feedback, one row per folder
     python planners/summarize.py compute <OUT/<task>> [tag ...]              score against compute, across sizes
+    python planners/summarize.py oracle <OUT/<task>> <grid tag> [tag ...]    every run against the grid oracle
 
 A tag "a+b" pools run folders a and b into one row (one configuration split over several jobs); a setup both hold
 counts once if it is the same episode, and stops the script if not. The score is the
@@ -24,6 +25,14 @@ config.txt (size=...); the parameter counts are the checkpoints' nominal sizes (
 PRED_PARAMS="1b=1.1e9,8b=7.6e9" when you have the exact counts). Planning GPU-seconds are listed too: they include what
 FLOPs miss (small batches, backward passes, fp16 or fp32) but depend on the GPU, PLAN_CHUNK and precision, so compare
 them only between runs on the same GPU type. With CSV=<path> the rows are also written there, for plotting.
+
+`oracle` compares every run with a grid-oracle run (preset grid, planners/grid.py: the action the model rates best,
+up to the grid's resolution), setup by setup on the setups both ran. The oracle's score is the model's ceiling;
+"oracle - run" is what a better optimizer could still win (mean +- s.e. of the paired differences). "run > oracle"
+counts setups where the run scored higher anyway: there, minimizing J better did not mean getting closer to the goal.
+"J step 1 above oracle" compares the first call of each episode, whose start state every run shares: how much higher
+the J of the run's first action is than the grid's (positive: the optimizer fell short; clearly negative: the grid is
+too coarse, run grid_fine).
 
 `rho` asks whether the execution feedback (planners.Feedback) tracks physical progress. The plan-log line of call t
 holds rho, dJ_real_prev and dJ_pred_prev of the step executed at call t-1; that step's physical decrease is
@@ -161,6 +170,37 @@ def compute(root, tags):
         print(f"\n{len(rows)} rows written to {out}")
 
 
+def oracle(root, tags):
+    if not tags:
+        sys.exit("oracle: name the grid run first: summarize.py oracle <OUT/<task>> <grid tag> [tag ...]")
+    ref_tag, tags = tags[0], tags[1:]
+    tags = tags or sorted(os.path.basename(d) for d in glob.glob(os.path.join(root, "*"))
+                          if os.path.isdir(d) and os.path.basename(d) != ref_tag)
+    ref = per_seed(root, ref_tag)
+    if not ref:
+        sys.exit(f"oracle: no episodes in {os.path.join(root, ref_tag)}")
+    score = "final reward" if os.environ.get("METRIC") == "final" else "NCR"
+    se = lambda v: v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else float("nan")
+    per_call = lambda runs, seeds: np.mean([c["rollouts"] for s in seeds for c in runs[s]["calls"]] or [np.nan])
+    ref_sc = np.array([r["score"] for r in ref.values()])
+    print(f"Oracle `{ref_tag}`: {len(ref)} setups, {score} {ref_sc.mean():.3f} +- {se(ref_sc):.3f} (s.e.), "
+          f"{per_call(ref, ref):,.0f} rollouts per call\n")
+    print(f"| Run | Shared setups | Run {score} | Oracle {score} | Oracle - run (mean +- s.e.) | Run > oracle "
+          f"| J step 1 above oracle | Rollouts / call |")
+    print("|---|---|---|---|---|---|---|---|")
+    for tag in tags:
+        runs = per_seed(root, tag)
+        shared = sorted(set(runs) & set(ref))
+        if not shared:
+            continue
+        a = np.array([runs[s]["score"] for s in shared])
+        b = np.array([ref[s]["score"] for s in shared])
+        dJ = np.array([runs[s]["calls"][0]["J_exec"] - ref[s]["calls"][0]["J_exec"] for s in shared
+                       if runs[s]["calls"] and ref[s]["calls"]])
+        print(f"| `{tag}` | {len(shared)} | {a.mean():.3f} | {b.mean():.3f} | {(b - a).mean():+.3f} +- {se(b - a):.3f} "
+              f"| {(a > b).sum()} | {f'{dJ.mean():+.4f}' if len(dJ) else '-'} | {per_call(runs, shared):,.0f} |")
+
+
 def rank(v):
     """ranks, tied values sharing their mean rank"""
     u, inv = np.unique(v, return_inverse=True)
@@ -226,7 +266,7 @@ def rho_table(root, tags):
 
 
 if __name__ == "__main__":
-    modes = dict(closed=closed, rho=rho_table, compute=compute)
+    modes = dict(closed=closed, rho=rho_table, compute=compute, oracle=oracle)
     if len(sys.argv) < 3 or sys.argv[1] not in modes:
         sys.exit(__doc__)
     modes[sys.argv[1]](sys.argv[2], sys.argv[3:])
