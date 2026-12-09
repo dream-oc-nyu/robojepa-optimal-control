@@ -1,0 +1,9 @@
+# Track rendered 4K60 slide & RoboCasa media MP4s inside presentation/
+!*.mp4
+
+# Ignore local Manim render scratch & temp artifacts (do NOT ignore assets/media/)
+/manim/media/
+__pycache__/
+*.pyc
+.DS_Store
+manim_reveal.html

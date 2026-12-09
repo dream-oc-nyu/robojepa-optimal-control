@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Geometry-Aware Action Optimization on Frozen RoboJEPA — ROB-GY 6323 Keynote</title>
+  <link rel="stylesheet" href="assets/vendor/fonts.css">
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="deck.css">
+  <style>
+    /* Manim-Slides Full-Bleed Zero-Flicker Stage */
+    .manim-stage {
+      position: relative;
+      flex: 1 1 auto;
+      width: 100%;
+      height: calc(100vh - var(--bar-h));
+      background: var(--canvas);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      cursor: pointer;
+    }
+
+    .manim-frame {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      max-width: calc((100vh - var(--bar-h)) * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      aspect-ratio: 16 / 9;
+      background: var(--canvas);
+      overflow: hidden;
+    }
+
+    .manim-video {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: var(--canvas);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 120ms linear;
+    }
+
+    .manim-video.is-live {
+      opacity: 1;
+      z-index: 2;
+    }
+
+    .act-pill-bar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .act-pill {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      font-size: 0.78rem;
+      font-weight: 500;
+      padding: 4px 9px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), border-color 160ms var(--ease-out);
+    }
+
+    .act-pill:hover {
+      color: var(--ink);
+      background: var(--surface);
+    }
+
+    .act-pill.active {
+      background: var(--cobalt-soft);
+      color: var(--cobalt);
+      border-color: var(--cobalt-border);
+      font-weight: 600;
+    }
+
+    .app-video-wrap {
+      position: relative;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--canvas);
+      overflow: hidden;
+      aspect-ratio: 16 / 9;
+      width: 100%;
+    }
+
+    .app-video-wrap video {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: var(--canvas);
+    }
+
+    /* Clean KaTeX editorial typography alignment */
+    .katex {
+      font-size: 1.02em;
+    }
+    .appendix-drawer .katex,
+    .notes-hud .katex {
+      color: inherit;
+    }
+    .notes-hud .katex {
+      font-size: 0.98em;
+    }
+  </style>
+</head>
+<body>
+  <div class="deck-root" id="deckRoot">
+    <!-- ═══════════════════════════════════════════════════════════════════════════
+         MAIN MANIM-SLIDES DOUBLE-BUFFERED STAGE (6 ACTS · 14 CLICKS)
+         ═══════════════════════════════════════════════════════════════════════════ -->
+    <main class="manim-stage" id="manimStage" aria-label="Manim keynote stage — click or press Space to advance">
+      <div class="manim-frame">
+        <video class="manim-video is-live" id="vidA" playsinline muted preload="auto"></video>
+        <video class="manim-video" id="vidB" playsinline muted preload="auto"></video>
+      </div>
+    </main>
+
+    <!-- ═══════════════════════════════════════════════════════════════════════════
+         MINIMAL EDITORIAL FOOTER BAR
+         ═══════════════════════════════════════════════════════════════════════════ -->
+    <nav class="deck-bar" aria-label="Presentation controls">
+      <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+
+      <div class="bar-left">
+        <div class="act-pill-bar" id="actPillBar"></div>
+      </div>
+
+      <div class="bar-center">
+        <div class="beat-pips" id="beatPips" aria-label="Act animation beats"></div>
+        <span class="slide-counter" id="slideCounter">1 / 14</span>
+      </div>
+
+      <div class="bar-right">
+        <button class="bar-btn" type="button" id="btnPrev" title="Previous beat (Left arrow)">Prev</button>
+        <button class="bar-btn" type="button" id="btnReplay" title="Replay current Manim animation (R)">Replay <kbd>R</kbd></button>
+        <button class="bar-btn" type="button" id="btnNext" title="Next beat (Space / Right arrow)">Next</button>
+        <button class="bar-btn" type="button" id="btnNotes" title="Toggle speaker notes &amp; 5:00 timer (N)">Notes <kbd>N</kbd></button>
+        <button class="bar-btn" type="button" id="btnAppendix" title="Open Q&amp;A Appendix Drawer (A)">Appendix <kbd>A</kbd></button>
+      </div>
+    </nav>
+
+    <!-- ═══════════════════════════════════════════════════════════════════════════
+         PRESENTER NOTES & 5:00 PACING HUD (N KEY — KATEX RENDERED)
+         ═══════════════════════════════════════════════════════════════════════════ -->
+    <aside class="notes-hud" id="notesHud" aria-label="Presenter speaking notes">
+      <div class="notes-top">
+        <div class="notes-meta" id="notesMeta">Act 1 · 0:00 – 1:05</div>
+        <div class="notes-timer-wrap">
+          <span class="notes-timer" id="notesTimer">00:00 / 05:00</span>
+          <button class="notes-timer-btn" type="button" id="timerToggle">Start</button>
+          <button class="notes-timer-btn" type="button" id="timerReset">Reset</button>
+        </div>
+      </div>
+      <ul class="notes-list" id="notesList"></ul>
+    </aside>
+
+    <!-- ═══════════════════════════════════════════════════════════════════════════
+         Q&A APPENDIX DRAWER (A KEY — 5 KATEX-RENDERED TABS + 3D MANIM SHELF)
+         ═══════════════════════════════════════════════════════════════════════════ -->
+    <div class="appendix-backdrop" id="appendixBackdrop"></div>
+    <aside class="appendix-drawer" id="appendixDrawer" aria-label="Q&A Appendix Drawer">
+      <div class="appendix-topbar">
+        <div class="appendix-heading">Q&amp;A Appendix</div>
+        <div class="appendix-tabs" id="appendixTabs">
+          <button class="appendix-tab active" type="button" data-app="a1">A1 · 3D Action Shelf</button>
+          <button class="appendix-tab" type="button" data-app="a2">A2 · Table I &amp; Wilcoxon</button>
+          <button class="appendix-tab" type="button" data-app="a3">A3 · Latency &amp; FD</button>
+          <button class="appendix-tab" type="button" data-app="a4">A4 · Multi-Cam &amp; Probes</button>
+          <button class="appendix-tab" type="button" data-app="a5">A5 · Evidence Receipt</button>
+        </div>
+        <button class="bar-btn" type="button" id="btnCloseAppendix">Close <kbd>Esc</kbd></button>
+      </div>
+
+      <div class="appendix-body">
+        <!-- A1: True 3D Manim Clipped Action Shelf -->
+        <div class="app-panel active" id="app-a1">
+          <div style="display:flex; align-items:baseline; justify-content:space-between; gap:16px; flex-wrap:wrap;">
+            <div>
+              <h3 class="app-title">A1 · 3D Clipped Action Shelf (\(\pm 10\text{ cm} \to \rho = 0.10\text{ m}\))</h3>
+              <p class="app-lead">Native 3D Manim scene: outside \(\pm 10\text{ cm}\) per axis, RoboJEPA clips inputs before \(\mathcal{P}\), flattening cost into a dead plateau (\(\partial J / \partial u = 0\)).</p>
+            </div>
+            <div class="segmented-toggle" id="clipToggle" role="tablist">
+              <button type="button" class="active" data-mode="wide">1. Wide \(\rho = 0.30\text{ m}\) (overshoot)</button>
+              <button type="button" data-mode="ball">2. Identifiable \(\rho = 0.10\text{ m}\) (fix)</button>
+            </div>
+          </div>
+
+          <div class="app-split" style="grid-template-columns: 1.45fr 1fr; align-items: center;">
+            <div class="app-video-wrap">
+              <video id="appA1Video" playsinline muted preload="auto"></video>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:12px;">
+              <div class="stat-block">
+                <h4>Zero-compute lift on wide baselines (ObjectReach, \(n = 20\))</h4>
+                <p>Under \(\rho = 0.30\text{ m}\), <span class="c-failure"><strong>39–66%</strong></span> of CEM / L-BFGS steps exceed \(10\text{ cm}\) and lower reward (\(-0.02\) to \(-0.09\)/step). Matching \(\rho = 0.10\text{ m}\) lifts 1B CEM-3 <span class="c-cobalt">\(0.495 \to 0.677\)</span> (\(p = 0.025\)) and 300M CEM-3 <span class="c-cobalt">\(0.237 \to 0.432\)</span> (\(p = 0.023\)).</p>
+              </div>
+              <div class="stat-block">
+                <h4>Why Ray-GN resists collapse at \(\rho = 0.30\text{ m}\)</h4>
+                <p>Anchoring at \(U_0 = 0\) keeps Ray-GN inside the identifiable basin, cutting \(&gt;10\text{ cm}\) actions to <span class="c-emerald"><strong>18.0%</strong></span> (300M ObjectReach: \(0.684\) at \(\rho = 0.30\text{ m}\) vs. \(0.673\) at \(\rho = 0.10\text{ m}\)).</p>
+              </div>
+              <div class="stat-block">
+                <h4>1B scaling requires \(\rho = 0.10\text{ m}\)</h4>
+                <p>Inside \(\rho = 0.10\text{ m}\), scaling \(\text{300M} \to \text{1B}\) lifts ObjectReach <span class="c-cobalt">\(0.673 \to 0.741\)</span> (\(p = 0.028\); \(d_T\) \(p = 0.011\)). At \(\rho = 0.30\text{ m}\), 1B stalls on ObjectReach (\(p = 0.77\)) and degrades Reach (<span class="c-failure">\(p = 0.040\)</span>).</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- A2: Full Table I & Exact Paired Wilcoxon -->
+        <div class="app-panel" id="app-a2">
+          <div>
+            <h3 class="app-title">A2 · Unified \(H = 1\) Benchmark (\(n = 20\)) &amp; Exact Paired Wilcoxon</h3>
+            <p class="app-lead">All eight Ray-GN conditions evaluated on canonical seeds 375–991 (\(0/20\) dropped objects on ObjectReach); medians in parentheses; \(\text{NCR}\) = normalized cumulative reward.</p>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Planner</th><th>\(\rho\text{ (m)}\)</th><th>1B Reach</th><th>1B ObjR</th><th>1B ObjR NCR</th>
+                <th>300M Reach</th><th>300M ObjR</th><th>300M ObjR NCR</th><th>Eq. Fwd / Ep</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>CEM (official)\(^\dagger\)</td><td>0.3</td><td>0.927</td><td>0.396</td><td>0.381</td><td>0.903</td><td>0.230</td><td>0.242</td><td class="mono">56,320</td></tr>
+              <tr><td>CEM-3\(^\dagger\)</td><td>0.3</td><td>0.893</td><td>0.495</td><td>0.438</td><td>0.949</td><td>0.237</td><td>0.286</td><td class="mono">15,360</td></tr>
+              <tr><td>CEM-3\(^\dagger\)</td><td>0.1</td><td>0.942</td><td>0.677</td><td>0.584</td><td>0.941</td><td>0.432</td><td>0.422</td><td class="mono">15,360</td></tr>
+              <tr><td>L-BFGS (\(K = 32\))\(^\dagger\)</td><td>0.3</td><td>0.884</td><td>0.310</td><td>0.267</td><td>0.930</td><td>0.207</td><td>0.227</td><td class="mono">~5,800</td></tr>
+              <tr><td>L-BFGS (\(K = 32\))\(^\dagger\)</td><td>0.1</td><td class="cell-best">0.944</td><td>0.545</td><td>0.502</td><td class="cell-best">0.950</td><td>0.301</td><td>0.369</td><td class="mono">~5,900</td></tr>
+              <tr><td>Smoothed GN + Patch\(^\S\)</td><td>box 0.1</td><td>0.820 (\(n=80\))</td><td>0.712 (0.780)</td><td class="cell-best">0.714</td><td>0.882 (\(n=80\))</td><td class="cell-best">0.817 (0.868)</td><td class="cell-best">0.761</td><td class="mono">1,855</td></tr>
+              <tr class="row-ours"><td>Ray-GN (\(\ell_1\), ours)</td><td>0.3</td><td>0.901 (0.967)\(^\ddagger\)</td><td>0.653 (0.884)</td><td>0.538</td><td>0.918 (0.983)\(^\ddagger\)</td><td>0.684 (0.890)</td><td>0.612</td><td class="mono">270–311</td></tr>
+              <tr class="row-ours"><td>Ray-GN (\(\ell_1\), ours)</td><td>0.1</td><td>0.885 (0.967)\(^\ddagger\)</td><td class="cell-best">0.741 (0.935)</td><td>0.629</td><td>0.862 (0.963)\(^\ddagger\)</td><td>0.673 (0.879)</td><td>0.592</td><td class="mono cell-best">258–302</td></tr>
+            </tbody>
+          </table>
+          <div class="stat-grid-2">
+            <div class="stat-block">
+              <h4>Exact paired Wilcoxon (\(n = 20\), matched setups)</h4>
+              <p>
+                <strong>ObjectReach \(\rho = 0.10\text{ m}\) (1B vs. 300M):</strong> Final <span class="c-cobalt">\(+0.068\) (\(p = 0.028\), \(14/20\) wins)</span>, \(d_T\) <span class="c-cobalt">\(-2.52\text{ cm}\) (\(p = 0.011\), \(16/20\) wins)</span>.<br>
+                <strong>ObjectReach \(\rho = 0.30\text{ m}\) (1B vs. 300M):</strong> Final \(-0.031\) (\(p = 0.766\)).<br>
+                <strong>Reach \(\rho = 0.30\text{ m}\) (1B vs. 300M):</strong> Final <span class="c-failure">\(-0.017\) (\(p = 0.040\))</span>, \(d_T\) <span class="c-failure">\(+0.53\text{ cm}\) (\(p = 0.024\))</span>.<br>
+                <strong>Same-GPU \(\ell_1\) vs. \(\ell_2\) Reach (300M / 1B):</strong> \(0.38\text{ cm}\) vs. \(0.33\text{ cm}\) (300M); \(2.26\text{ cm}\) vs. \(1.32\text{ cm}\) (1B).
+              </p>
+            </div>
+            <div class="stat-block">
+              <h4>Teammate Smoothed GN + Patch (\(^\S\)) &amp; Disclosures</h4>
+              <p>
+                \(^\S\) Mingyuan's <span class="mono">gn_smooth_patch</span> (\(\sigma = 0.20 \to 0.7\times\), \(32\) samples, patch weight \(w \propto |g - o_0|^4\), \(1{,}855\) roll./ep): on matched 20 ObjectReach seeds it achieves <span class="c-emerald">\(0/20\) zero-reward stalls</span> (300M \(0.817\), \(14/20\) wins vs. Ray-GN; full \(n=40\): \(0.814\) / \(0.741\)), while Ray-GN wins \(12/20\) on 1B (\(0.741\) vs. \(0.712\), median \(0.935\) vs. \(0.780\)) at \(7.2\times\) fewer rollouts. On \(H=5\) (\(6{,}678\) roll./ep): ObstacleReach (\(n=50\)) hits \(0.670\) (300M) / \(0.605\) (1B); ObjectPush (\(n=40\)) hits \(0.083\) / \(0.111\) (med \(0.000\) / \(0.017\); \(9/40 &gt; 1\text{ cm}\), max \(0.965\)).<br>
+                \(^\dagger\) Team baseline suite (\(n = 20\)). \(^\ddagger\) Single-start Reach stalls on saddle seed <span class="mono">442</span> (\(0.000\)); excluding 442, \(\rho = 0.30\text{ m}\) averages \(0.966\) (300M) / \(0.949\) (1B).
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- A3: RTX 8000 Latency Attribution & Why FD Beats Autodiff (Probe A) -->
+        <div class="app-panel" id="app-a3">
+          <div>
+            <h3 class="app-title">A3 · RTX 8000 Latency Attribution &amp; Why FD Beats Autodiff</h3>
+            <p class="app-lead">Symmetric \(\pm 2\text{ cm}\) finite differences avoid both ViT patch-jitter gradient sign flips and autodiff's \(5.3\times\) backward-pass latency tax (\(325\text{ ms/roll}\)).</p>
+          </div>
+          <div class="app-split" style="grid-template-columns: 1.45fr 1fr; align-items: stretch;">
+            <div class="app-canvas-wrap" style="min-height:330px;">
+              <canvas id="canvas-latency" aria-label="RTX 8000 episode latency breakdown"></canvas>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:12px; justify-content:center;">
+              <div class="stat-block">
+                <h4>Why finite differences beat autodiff (Probe A)</h4>
+                <p>At \(U = 0\) on frozen 300M (\(H = 5\)), exact autodiff catches sub-patch ViT ripples and points nearly opposite the physical goal (<span class="c-failure">\(\cos = -0.99\)</span>; 22M: \(-0.75\)). Symmetric \(\varepsilon = 2\text{–}3\text{ cm}\) FD bridges those ripples in one forward batch, recovering <span class="c-emerald">\(\cos = +0.22\text{ to }+0.24\)</span> (\(0.74\text{–}0.86\) alignment with smooth macroscopic slope).</p>
+              </div>
+              <div class="stat-block">
+                <h4>Hardware latency breakdown (uncompiled fp16)</h4>
+                <p>On identical RTX 8000 hardware, Ray-GN's \(1.3\times\) small-batch overhead is dwarfed by autodiff's <span class="c-failure">\(5.3\times\) backward tax</span>. Moreover, \(45\text{–}49\%\) of 300M Ray-GN wall time is fixed MuJoCo + ViT-G encoding rather than planning.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- A4: Cross-Scale Probes A/B/C & Five Negative Controls -->
+        <div class="app-panel" id="app-a4">
+          <div>
+            <h3 class="app-title">A4 · Cross-Scale Geometry Probes (\(22\text{M} \to 1\text{B}\)) &amp; Negative Controls</h3>
+            <p class="app-lead">Offline predictor probes diagnose camera drift and detour ranking before closed-loop runs; five boundary cases map where each mechanism stops.</p>
+          </div>
+          <div class="app-split" style="grid-template-columns: 1.15fr 1fr;">
+            <div class="app-canvas-wrap" style="min-height:240px;">
+              <canvas id="canvas-probec" aria-label="Probe C detour margin across 22M, 100M, 300M, and 1B"></canvas>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:10px; justify-content:center;">
+              <div class="stat-block">
+                <h4>Probe B: Foreign-goal contraction (\(r = 5\text{ cm}\))</h4>
+                <p>Mean \(\Delta J_{\text{foreign}}\) across 12 random moves toward an unrelated goal: wrist View 1 hits <span class="c-failure">\(-0.031\)</span> (22M), <span class="c-failure">\(-0.046\)</span> (100M), <span class="c-failure">\(-0.052\)</span> (300M), and <span class="c-failure">\(-0.035\)</span> (1B, \(-32\%\)); fixed side View 0 stays <span class="c-cobalt">\(\ge 0\)</span> at every scale.</p>
+              </div>
+              <div class="stat-block">
+                <h4>Probe C: Predictive detour margin (\(H = 5\))</h4>
+                <p>300M View 0 prefers detours (<span class="c-cobalt">\(+0.00519\)</span>, \(2/2\)), whereas short-horizon 1B flips negative (<span class="c-failure">\(-0.00550\)</span> native, \(0/2\)), predicting 1B closed-loop inversion (\(0.292\) vs. CEM \(0.430\)).</p>
+              </div>
+            </div>
+          </div>
+          <table class="data-table">
+            <thead><tr><th>Negative Control / Boundary</th><th>Task &amp; Scale</th><th>\(n\)</th><th>Observed Result</th><th>Diagnosed Mechanism</th></tr></thead>
+            <tbody>
+              <tr><td>View 0 only on \(H = 1\)</td><td>300M Reach</td><td class="mono">4</td><td class="mono cell-fail">NCR \(0.838 \to 0.499\) (\(11.4\text{ cm}\))</td><td>Dropping wrist camera removes depth cues on single-step precision reach.</td></tr>
+              <tr><td>1B ObstacleReach (all 4)</td><td>1B \(H = 5\)</td><td class="mono">2</td><td class="mono cell-fail">Ray-GN 0.306 / Hybrid 0.292 vs CEM 0.430</td><td>Short-horizon 1B misranks detours (\(-0.0055\)); sharper planners plunge into wrong valley.</td></tr>
+              <tr><td>ObjectPush (contact)</td><td>300M \(H = 5\)</td><td class="mono">2</td><td class="mono cell-fail">CEM 0.000 / Hybrid 0.001</td><td>Frozen 300M predictor lacks non-prehensile flour-bag contact physics.</td></tr>
+              <tr><td>Coarse-to-fine H-GN</td><td>300M Obstacle</td><td class="mono">2</td><td class="mono cell-fail">0.717 (s0) / 0.039 (s1)</td><td>Absolute switch threshold saves time on s0 (\(212\text{ s}\)) but misfires on s1.</td></tr>
+              <tr><td>Normalized-change cost</td><td>300M Obstacle</td><td class="mono">1</td><td class="mono cell-fail">0.000 (\(d_T = 60.1\text{ cm}\))</td><td>Rescaling latent deltas breaks \(\ell_1\) calibration across horizons.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- A5: Inspectable Claim-to-Evidence Receipt -->
+        <div class="app-panel" id="app-a5">
+          <div>
+            <h3 class="app-title">A5 · Inspectable Claim-to-Evidence Receipt</h3>
+            <p class="app-lead">Every reported metric traces directly to <span class="mono">findings/results_summary.json</span> and <span class="mono">findings/probes/</span> across strictly frozen checkpoints (\(22\text{M} \to 1\text{B}\)).</p>
+          </div>
+          <table class="data-table">
+            <thead><tr><th>Claim</th><th>Run Tag / Artifact</th><th>Denominator</th><th>Hardware / Protocol</th><th>Caveat / Audit Note</th></tr></thead>
+            <tbody>
+              <tr><td>Plain GN stall vs. Ray-GN \(65\times\) cut</td><td class="mono">300m_gn_l1_unboxed{_noextrap}</td><td class="mono">\(n = 4\) (s0–3)</td><td>RTX 8000 uncompiled fp16, PAPER=1</td><td>Same-GPU controlled ablation; \(\rho = 0.30\text{ m}\); \(24.79 \to 0.38\text{ cm}\).</td></tr>
+              <tr><td>\(22\text{–}24\times\) faster vs. Heavy CEM</td><td class="mono">300m_cem_heavy vs 300m_gn_l1/l2</td><td class="mono">\(n = 4\) (s0–3)</td><td>RTX 8000 uncompiled fp16, PAPER=1</td><td>\(22\text{–}24\text{ s}\) vs. \(527\text{ s}\) plan; \(278\text{–}308\) vs. \(8{,}704\) rollouts.</td></tr>
+              <tr><td>ObjectReach \(0.673 \to 0.741\)</td><td class="mono">{300m,1b}_t1_gn_r010</td><td class="mono">\(n = 20\) (375..991)</td><td>RTX 8000, PAPER=1, \(0/20\) drops</td><td>Paired Wilcoxon \(p = 0.028\) in report (exact JSON \(p = 0.02685\)), \(d_T\) \(p = 0.011\). Team baselines\(^\dagger\) same-seed suite.</td></tr>
+              <tr><td>StandMixer clear \((36.2 \to 13.3\text{ cm})\)</td><td class="mono">300m_cem_gn_v0 vs 300m_cem_128</td><td class="mono">\(n = 2\) (s0, s1)</td><td>RTX 8000, PAPER=1, \(H = 5\)</td><td>\(1\text{–}1\) split on mean (\(0.585\) vs. \(0.556\)); Side-cam CEM lifts \(2/2\) seeds \((0.493 \to 0.556)\).</td></tr>
+              <tr><td>Wrist drift \(-32\%\) / Probe C flip</td><td class="mono">findings/probes/probe_{22m..1b}.json</td><td class="mono">\(n = 2\), 12 dirs</td><td>Offline predictor probe, \(H = 5\), \(r = 5\text{ cm}\)</td><td>Verified across frozen 22M, 100M, 300M, 1B checkpoints on StandMixer setups.</td></tr>
+              <tr><td>Smoothed GN + Patch (team, 420 eps)</td><td class="mono">gn_smooth_patch (commit 211a5ff)</td><td class="mono">\(n = 80/40/50/40\)</td><td>\(\sigma=0.20\), \(32\) samp., \(w \propto |g-o_0|^4\)</td><td>Exact \(1{,}855\) (\(H=1\)) / \(6{,}678\) (\(H=5\)) roll./ep; matched 20-seed ObjR \(0.817\) (300M) / \(0.712\) (1B), \(0/40\) zeros; ObstacleReach \(0.670 / 0.605\); ObjectPush \(0.083 / 0.111\).</td></tr>
+              <tr><td>World-model faithfulness grounding</td><td class="mono">Laiz &amp; Schneider (arXiv:2610.37588)</td><td class="mono">Literature cite</td><td>DreamerV3, TD-MPC2, LeWM (LRC)</td><td>Defines faithful latent world models via transition equivariance; shows high task reward does not imply faithful latent dynamics.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="assets/vendor/katex/katex.min.js"></script>
+  <script src="assets/vendor/katex/auto-render.min.js"></script>
+  <script src="data.js"></script>
+  <script src="manim_manifest.js"></script>
+  <script src="scenes.js"></script>
+  <script src="deck.js"></script>
+</body>
+</html>
