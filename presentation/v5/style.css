@@ -297,3 +297,38 @@ table.res.h5 td i { display: block; font-style: normal; font-size: 15px; color: 
 .tk-next { position: absolute; left: 64px; right: 64px; top: 880px; font-size: 23px; line-height: 1.5; color: var(--ink-2); padding: 16px 26px; border-left: 4px solid var(--ochre); background: #f7f1e6; border-radius: 6px; }
 .tk-next b { color: var(--ink); }
 .tk-next { top: 800px; }
+
+/* slide 4 cost plot + slide 4b */
+.rbottom2 { position: absolute; left: 64px; right: 64px; top: 528px; bottom: 96px; display: grid; grid-template-columns: 1120px 1fr; gap: 28px; }
+.cost-card, .pair-card { background: var(--paper); border: 1.5px solid var(--rule); border-radius: 14px; padding: 14px 22px 6px; display: flex; flex-direction: column; }
+.cost-card svg.chart { flex: 1; min-height: 0; }
+.cost-legend { display: flex; gap: 22px; font-size: 17px; color: var(--ink-2); align-items: center; }
+.cost-legend span { display: inline-flex; align-items: center; gap: 7px; }
+.cost-legend .sz:first-of-type { margin-left: 10px; }
+.cost-legend .dot { width: 14px; height: 14px; border-radius: 50%; display: inline-block; }
+.cost-legend .ring { width: 11px; height: 11px; border-radius: 50%; border: 2.5px solid #52525b; display: inline-block; }
+.cost-legend .swatch { width: 18px; height: 14px; border-radius: 3px; background: #fbeeec; border: 1px solid #ecc9c3; display: inline-block; }
+svg.chart .lab { font-size: 19px; font-weight: 600; }
+svg.chart .ax.sm { font-size: 14px; }
+.cost-side { display: flex; flex-direction: column; gap: 14px; }
+.cost-big { background: var(--paper); border: 1.5px solid var(--rule); border-radius: 12px; padding: 10px 20px; display: flex; align-items: baseline; gap: 14px; }
+.cost-big b { font-size: 40px; color: #b43427; font-variant-numeric: tabular-nums; min-width: 140px; }
+.cost-big.blue b { color: #2a62c0; }
+.cost-big span { font-size: 17px; color: var(--ink-3); }
+.cost-side .rt-so { margin-top: 0; font-size: 19px; line-height: 1.45; padding: 14px 18px; flex: 1; }
+.trio { position: absolute; left: 64px; right: 64px; top: 176px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.trio figure { margin: 0; }
+.trio img, .trio video { display: block; width: 100%; aspect-ratio: 626/470; object-fit: cover; border-radius: 8px; max-height: 330px; }
+.trio figcaption { font-size: 18px; color: var(--ink-2); margin-top: 6px; }
+.pairrow { position: absolute; left: 64px; right: 64px; top: 592px; bottom: 92px; display: grid; grid-template-columns: 1fr 520px; gap: 26px; align-items: stretch; }
+.pair-card svg.chart { flex: 1; min-height: 0; }
+.pair-so { margin-top: 0; display: flex; align-items: center; font-size: 21px; line-height: 1.5; padding: 18px 22px; }
+
+.rbottom2 { bottom: 112px; }
+.cost-side { justify-content: center; }
+.cost-side .rt-so { flex: none; }
+.pairrow { bottom: 108px; }
+.pair-so { display: block; align-self: center; }
+.pair-card { min-height: 0; overflow: hidden; }
+.pair-card svg.chart { height: 100%; min-height: 0; }
+.cost-big b { min-width: 190px; white-space: nowrap; }
