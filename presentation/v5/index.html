@@ -324,8 +324,9 @@
           <tr><th>Reach</th><th>ObjectReach</th><th>Reach</th><th>ObjectReach</th></tr>
         </thead>
         <tbody>
-          <tr><td class="l">Ray-GN</td><td>0.862</td><td>0.673</td><td class="best">0.885</td><td class="best">0.741</td><td class="mono">≈ 300</td></tr>
-          <tr><td class="l">Smoothed GN + patch weighting</td><td class="best">0.882<sup>*</sup></td><td class="best">0.817</td><td>0.820<sup>*</sup></td><td>0.712</td><td class="mono">≈ 1,900</td></tr>
+          <tr><td class="l">CEM (the paper's planner)</td><td class="best">0.883</td><td>0.651</td><td>0.879</td><td class="best">0.809</td><td class="mono">≈ 56,000</td></tr>
+          <tr><td class="l">Ray-GN</td><td>0.862</td><td>0.673</td><td class="best">0.885</td><td>0.741</td><td class="mono">≈ 300</td></tr>
+          <tr><td class="l">Smoothed GN + patch weighting</td><td>0.882<sup>*</sup></td><td class="best">0.817</td><td>0.820<sup>*</sup></td><td>0.712</td><td class="mono">≈ 1,900</td></tr>
         </tbody>
       </table>
     </div>
@@ -338,11 +339,11 @@
         </div>
         <figcaption>Ray-GN, 1B, ObjectReach, side camera. The can ends 0.1 cm from its goal (\(r_T\) = 0.99) after 5 steps and ≈ 300 rollouts.</figcaption>
       </figure>
-      <div class="rt-so">Both Gauss–Newton variants plan with forward passes only, no backprop. Ray-GN is cheapest and improves from 300M to 1B on ObjectReach (p = 0.028); patch weighting is best on 300M at 7× Ray-GN's rollouts.</div>
+      <div class="rt-so">With ≈ 190× fewer rollouts and forward passes only, Ray-GN is within ≈ 0.02 of CEM on three of four columns; on 1B ObjectReach it trails by 0.07. It improves from 300M to 1B on ObjectReach (p = 0.028); patch weighting is best on 300M ObjectReach at 7× Ray-GN's rollouts.</div>
     </div>
 
     <div class="slide-footer">
-      <span>Ray-GN and smoothed GN ObjectReach: the same 20 setups (seeds 375–991). <sup>*</sup>Reach, 80 setups. Bold: best per column. p: paired Wilcoxon over the 20 setups. \(r_T = \max(0, 1 - d_T/d_0)\), \(d\): gripper (Reach) or object (ObjectReach) distance to the goal.</span>
+      <span>CEM, Ray-GN and smoothed GN ObjectReach: the same 20 setups (seeds 375–991). <sup>*</sup>Reach, 80 setups. Bold: best per column. p: paired Wilcoxon over the 20 setups. \(r_T = \max(0, 1 - d_T/d_0)\), \(d\): gripper (Reach) or object (ObjectReach) distance to the goal.</span>
       <span class="page-num mono"></span>
     </div>
   </section>
