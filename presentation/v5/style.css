@@ -332,3 +332,45 @@ svg.chart .ax.sm { font-size: 14px; }
 .pair-card { min-height: 0; overflow: hidden; }
 .pair-card svg.chart { height: 100%; min-height: 0; }
 .cost-big b { min-width: 190px; white-space: nowrap; }
+
+/* slide 4c: full matched baseline table + Pareto frontier (flex layout: zero overlap) */
+.pareto-stage {
+  position: absolute; left: 64px; right: 64px; top: 148px; bottom: 56px;
+  display: flex; flex-direction: column; gap: 18px;
+}
+.pareto-tbl-box {
+  flex: none; background: var(--paper); border: 1.5px solid var(--rule);
+  border-radius: 14px; padding: 10px 22px 6px;
+}
+table.res.compact { font-size: 17.5px; line-height: 1.25; }
+table.res.compact th { font-size: 15px; padding: 6px 10px; }
+table.res.compact td { padding: 5.5px 10px; }
+table.res.compact td.mono { font-size: 16.5px; }
+table.res.compact tr:last-child td { border-bottom: none; }
+table.res.compact .fam-tag {
+  display: inline-block; font-size: 13px; font-weight: 600; padding: 1px 8px;
+  border-radius: 999px; background: var(--surface); color: var(--ink-2);
+}
+table.res.compact .fam-tag.gn { background: var(--cobalt-soft); color: var(--cobalt); }
+table.res.compact .fam-tag.samp { background: #fbf0ee; color: var(--rust); }
+table.res.compact .fam-tag.grad { background: #e8f5f3; color: #0f766e; }
+.pareto-bottom {
+  flex: 1; min-height: 0;
+  display: grid; grid-template-columns: 1150px 1fr; gap: 24px;
+}
+.pareto-bottom .cost-card { min-height: 0; overflow: hidden; padding: 12px 20px 8px; }
+.pareto-bottom .cost-card svg.chart { flex: 1; min-height: 0; height: 100%; width: 100%; }
+.pareto-bottom .cost-legend { gap: 15px; font-size: 15px; flex-wrap: wrap; margin-bottom: 4px; }
+.cost-legend .dash {
+  width: 20px; height: 0; border-top: 2.5px dashed var(--emerald); display: inline-block;
+}
+.pareto-bottom svg.chart .lab { font-size: 16px; font-weight: 600; }
+.pareto-bottom .cost-side { justify-content: center; gap: 14px; min-height: 0; }
+.pareto-bottom .cost-big {
+  display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 16px;
+  padding: 12px 18px;
+}
+.pareto-bottom .cost-big b { font-size: 32px; min-width: 0; white-space: nowrap; }
+.pareto-bottom .cost-big span { font-size: 16.5px; line-height: 1.35; }
+.cost-big.green b { color: var(--emerald); }
+.pareto-bottom .rt-so { font-size: 18px; line-height: 1.45; padding: 14px 18px; }
