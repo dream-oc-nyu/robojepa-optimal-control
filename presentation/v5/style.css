@@ -374,3 +374,69 @@ table.res.compact .fam-tag.grad { background: #e8f5f3; color: #0f766e; }
 .pareto-bottom .cost-big span { font-size: 16.5px; line-height: 1.35; }
 .cost-big.green b { color: var(--emerald); }
 .pareto-bottom .rt-so { font-size: 18px; line-height: 1.45; padding: 14px 18px; }
+
+/* slide 7 (#s5): cost valleys morph animation + H=5 faithfulness chart */
+.valley-stage {
+  position: absolute; left: 64px; right: 64px; top: 150px; bottom: 56px;
+  display: flex; flex-direction: column; gap: 16px;
+}
+.valley-grid {
+  flex: 1; min-height: 0;
+  display: grid; grid-template-columns: 1.06fr 1fr; gap: 26px;
+}
+.valley-card {
+  background: var(--paper); border: 1.5px solid var(--rule); border-radius: 14px;
+  padding: 16px 22px 14px; display: flex; flex-direction: column; gap: 10px;
+  min-height: 0; overflow: hidden;
+}
+.valley-head {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  font-size: 17px; font-weight: 600;
+}
+.vpill {
+  padding: 3px 12px; border-radius: 999px; font-size: 16px; font-weight: 600;
+}
+.vpill.good { background: var(--cobalt-soft); color: var(--cobalt); border: 1px solid var(--cobalt-line); }
+.vpill.bad { background: #fbf0ee; color: var(--rust); border: 1px solid #e6b8b0; }
+.varrow { color: var(--ink-3); font-size: 20px; }
+.valley-vid {
+  flex: 1; min-height: 0; width: 100%; height: 100%;
+  object-fit: contain; background: #faf9f6; border-radius: 10px;
+  border: 1px solid #ece8df;
+}
+.valley-cap {
+  font-size: 17px; line-height: 1.42; color: var(--ink-2);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.valley-chart-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+}
+.valley-chart-head b { font-size: 23px; font-weight: 600; color: var(--ink); }
+.valley-chart-head span { font-size: 17px; color: var(--ink-3); }
+.valley-card svg.chart { flex: 1; min-height: 0; width: 100%; height: 100%; }
+svg.chart .grp-lbl { font-size: 16.5px; font-weight: 600; fill: var(--ink); }
+svg.chart .grp-sub { font-size: 14.5px; font-weight: 400; fill: var(--ink-3); }
+svg.chart .bar-lbl { font-size: 16px; fill: var(--ink-2); }
+svg.chart .bar-val { font-size: 16.5px; font-weight: 600; fill: var(--ink); font-variant-numeric: tabular-nums; }
+svg.chart .bar-note { font-size: 14.5px; font-weight: 600; }
+.valley-insight {
+  font-size: 17.5px; line-height: 1.42; color: var(--ink);
+  padding: 11px 15px; border-left: 3.5px solid var(--rust);
+  background: #fbf3f1; border-radius: 6px;
+}
+.valley-cite {
+  flex: none; font-size: 19.5px; line-height: 1.45; color: var(--ink);
+  background: #eaf3ee; border: 1px solid var(--emerald-line);
+  border-radius: 10px; padding: 14px 22px;
+}
+.valley-cite .cite { color: var(--ink-2); font-style: italic; }
+
+/* slide 8 (#s6): clean flex takeaways (zero overlap with tk-next) */
+.tk-stage {
+  position: absolute; left: 64px; right: 64px; top: 176px; bottom: 68px;
+  display: flex; flex-direction: column; gap: 20px; justify-content: space-between;
+}
+.tk-stage .tk { position: static; gap: 20px; flex: 1; justify-content: center; }
+.tk-stage .tk-card { padding: 24px 32px; grid-template-columns: 44px 1fr 390px; }
+.tk-stage .tk-num b { font-size: 46px; }
+.tk-stage .tk-next { position: static; }

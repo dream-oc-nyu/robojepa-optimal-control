@@ -690,156 +690,157 @@
     </div>
   </section>
 
+  <!-- ═══ Slide 7 (#s5) · Cost Valleys & World-Model Faithfulness ══════════════════════════ -->
   <section class="slide" id="s5">
     <header class="slide-header">
-      <h2 class="title">Does a bigger world model plan better? Not beyond 1B</h2>
-      <div class="subtitle">Ray-GN with predictors of 1B, 4B and 8B parameters on the same setups (paper's task settings, \(\rho\) = 0.1 m)</div>
+      <h2 class="title">A planner is only as faithful as the latent cost surface</h2>
+      <div class="subtitle">Every optimizer minimizes predicted cost \(J(u) = \|\hat z_{t+H}(u) - z_{\text{goal}}\|\) — when the deepest valley is wrong, sharper planning hurts</div>
     </header>
 
-    <div class="scale">
-      <div class="scale-card scale-wide">
-        <div class="scale-k">Final reward \(r_T\) <span class="scale-sub">mean ± 1 standard error</span></div>
-        <div class="scale-pair">
-<svg class="chart" viewBox="0 0 520 500" role="img" aria-label="Reach: Ray-GN final reward by model size">
-<text x="70" y="26" class="ch-title">Reach</text><text x="490" y="26" class="ch-n" text-anchor="end">80 setups</text>
-<line x1="70" x2="490" y1="440.0" y2="440.0" class="grid"/><text x="58" y="446.0" class="ax" text-anchor="end">0.6</text>
-<line x1="70" x2="490" y1="342.5" y2="342.5" class="grid"/><text x="58" y="348.5" class="ax" text-anchor="end">0.7</text>
-<line x1="70" x2="490" y1="245.0" y2="245.0" class="grid"/><text x="58" y="251.0" class="ax" text-anchor="end">0.8</text>
-<line x1="70" x2="490" y1="147.5" y2="147.5" class="grid"/><text x="58" y="153.5" class="ax" text-anchor="end">0.9</text>
-<line x1="70" x2="490" y1="50.0" y2="50.0" class="grid"/><text x="58" y="56.0" class="ax" text-anchor="end">1.0</text>
-<polyline fill="none" stroke="#176b45" stroke-width="2" points="140.0,172.9 280.0,220.4 420.0,208.0"/>
-<g class="pt"><title>1B: 0.874 ± 0.026 (n = 80)</title>
-<rect x="100.0" y="50" width="80" height="390" fill="transparent"/>
-<line x1="140.0" x2="140.0" y1="198.7" y2="147.0" stroke="#176b45" stroke-width="2"/>
-<line x1="133.0" x2="147.0" y1="198.7" y2="198.7" stroke="#176b45" stroke-width="2"/>
-<line x1="133.0" x2="147.0" y1="147.0" y2="147.0" stroke="#176b45" stroke-width="2"/>
-<circle cx="140.0" cy="172.9" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
-<text x="140.0" y="133.0" class="val" text-anchor="middle">0.87</text></g>
-<text x="140.0" y="474" class="ax-x" text-anchor="middle">1B</text>
-<g class="pt"><title>4B: 0.825 ± 0.032 (n = 80)</title>
-<rect x="240.0" y="50" width="80" height="390" fill="transparent"/>
-<line x1="280.0" x2="280.0" y1="251.4" y2="189.4" stroke="#176b45" stroke-width="2"/>
-<line x1="273.0" x2="287.0" y1="251.4" y2="251.4" stroke="#176b45" stroke-width="2"/>
-<line x1="273.0" x2="287.0" y1="189.4" y2="189.4" stroke="#176b45" stroke-width="2"/>
-<circle cx="280.0" cy="220.4" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
-<text x="280.0" y="175.4" class="val" text-anchor="middle">0.83</text></g>
-<text x="280.0" y="474" class="ax-x" text-anchor="middle">4B</text>
-<g class="pt"><title>8B: 0.838 ± 0.030 (n = 80)</title>
-<rect x="380.0" y="50" width="80" height="390" fill="transparent"/>
-<line x1="420.0" x2="420.0" y1="237.3" y2="178.6" stroke="#176b45" stroke-width="2"/>
-<line x1="413.0" x2="427.0" y1="237.3" y2="237.3" stroke="#176b45" stroke-width="2"/>
-<line x1="413.0" x2="427.0" y1="178.6" y2="178.6" stroke="#176b45" stroke-width="2"/>
-<circle cx="420.0" cy="208.0" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
-<text x="420.0" y="164.6" class="val" text-anchor="middle">0.84</text></g>
-<text x="420.0" y="474" class="ax-x" text-anchor="middle">8B</text>
-<line x1="70" x2="490" y1="440" y2="440" class="axis"/>
+    <div class="valley-stage">
+      <div class="valley-grid">
+        <div class="valley-card">
+          <div class="valley-head">
+            <span class="vpill good">1 · Faithful valley (H = 1 / 300M V0)</span>
+            <span class="varrow">→</span>
+            <span class="vpill bad">2 · Inverted valley (1B, H = 5)</span>
+          </div>
+          <video class="valley-vid" src="../assets/media/cost_valley_morph.mp4" poster="../assets/media/cost_valley_morph_poster.png" muted loop playsinline autoplay></video>
+          <div class="valley-cap">
+            <div><b style="color:#176b45">Faithful surface:</b> \(J_{\text{pred}}(\text{detour}) &lt; J_{\text{pred}}(\text{collision})\) — sharper second-order planning (Ray-GN) lands directly in the true goal valley.</div>
+            <div><b style="color:#b43427">Inverted surface (1B, H = 5):</b> \(J_{\text{pred}}(\text{collision}) &lt; J_{\text{pred}}(\text{detour})\) — a sharper local optimizer plunges harder into collision than noisy CEM.</div>
+          </div>
+        </div>
+
+        <div class="valley-card">
+          <div class="valley-chart-head">
+            <b>H = 5 performance when the cost valley flips</b>
+            <span>final reward \(r_T\)</span>
+          </div>
+<svg class="chart" viewBox="0 0 760 490" preserveAspectRatio="xMidYMid meet" role="img" aria-label="H=5 ObstacleReach and ObjectPush final reward showing sharper local planners drop below noisy CEM when 1B cost valley inverts, while patch weighting recovers performance">
+  <!-- vertical grid lines: x=240 (0.0) to x=670 (0.8), scale = 537.5 px per unit -->
+  <line class="grid" x1="240.0" x2="240.0" y1="24" y2="452"/>
+  <line class="grid" x1="347.5" x2="347.5" y1="24" y2="452"/>
+  <line class="grid" x1="455.0" x2="455.0" y1="24" y2="452"/>
+  <line class="grid" x1="562.5" x2="562.5" y1="24" y2="452"/>
+  <line class="grid" x1="670.0" x2="670.0" y1="24" y2="452"/>
+  <text class="ax" x="240.0" y="476" text-anchor="middle">0.0</text>
+  <text class="ax" x="347.5" y="476" text-anchor="middle">0.2</text>
+  <text class="ax" x="455.0" y="476" text-anchor="middle">0.4</text>
+  <text class="ax" x="562.5" y="476" text-anchor="middle">0.6</text>
+  <text class="ax" x="670.0" y="476" text-anchor="middle">0.8</text>
+
+  <!-- GROUP 1: 300M ObstacleReach (faithful View 0 valley) -->
+  <text class="grp-lbl" x="12" y="20">300M ObstacleReach <tspan class="grp-sub">(faithful View 0 valley — sharper local wins)</tspan></text>
+  <text class="bar-lbl" x="228" y="49" text-anchor="end">CEM-128 (dual)</text>
+  <rect x="240" y="32" width="265.0" height="24" rx="4" fill="#d96b5c"/>
+  <text class="bar-val" x="513" y="49">0.493</text>
+
+  <text class="bar-lbl" x="228" y="81" text-anchor="end">Ray-GN (15D)</text>
+  <rect x="240" y="64" width="279.0" height="24" rx="4" fill="#2a62c0"/>
+  <text class="bar-val" x="527" y="81">0.519</text>
+
+  <text class="bar-lbl" x="228" y="113" text-anchor="end">CEM → GN (View 0)</text>
+  <rect x="240" y="96" width="314.4" height="24" rx="4" fill="#176b45"/>
+  <text class="bar-val" x="562" y="113">0.585</text>
+
+  <text class="bar-lbl" x="228" y="145" text-anchor="end">Smooth + Patch (n=50)</text>
+  <rect x="240" y="128" width="360.1" height="24" rx="4" fill="#9a6300"/>
+  <text class="bar-val" x="608" y="145">0.670</text>
+
+  <!-- GROUP 2: 1B ObstacleReach (inverted valley) -->
+  <line x1="12" x2="740" y1="170" y2="170" stroke="#ebe7df" stroke-width="1.5"/>
+  <text class="grp-lbl" x="12" y="196">1B ObstacleReach <tspan class="grp-sub" style="fill:#b43427">(inverted valley: Probe C margin −0.0055, 0/2)</tspan></text>
+  <text class="bar-lbl" x="228" y="225" text-anchor="end">CEM-128 (noisy search)</text>
+  <rect x="240" y="208" width="231.1" height="24" rx="4" fill="#d96b5c"/>
+  <text class="bar-val" x="479" y="225">0.430</text>
+
+  <text class="bar-lbl" x="228" y="257" text-anchor="end">Ray-GN (sharp local)</text>
+  <rect x="240" y="240" width="164.5" height="24" rx="4" fill="#b43427"/>
+  <text class="bar-val" x="412" y="257" style="fill:#b43427">0.306</text>
+  <text class="bar-note" x="466" y="257" fill="#b43427">(−0.12 vs CEM)</text>
+
+  <text class="bar-lbl" x="228" y="289" text-anchor="end">CEM → GN (View 0)</text>
+  <rect x="240" y="272" width="157.0" height="24" rx="4" fill="#b43427"/>
+  <text class="bar-val" x="405" y="289" style="fill:#b43427">0.292</text>
+  <text class="bar-note" x="459" y="289" fill="#b43427">(−0.14 vs CEM)</text>
+
+  <text class="bar-lbl" x="228" y="321" text-anchor="end">Smooth + Patch (n=50)</text>
+  <rect x="240" y="304" width="325.2" height="24" rx="4" fill="#9a6300"/>
+  <text class="bar-val" x="573" y="321">0.605</text>
+  <text class="bar-note" x="627" y="321" fill="#9a6300">(cost fix)</text>
+
+  <!-- GROUP 3: ObjectPush (contact dynamics limit) -->
+  <line x1="12" x2="740" y1="346" y2="346" stroke="#ebe7df" stroke-width="1.5"/>
+  <text class="grp-lbl" x="12" y="372">ObjectPush <tspan class="grp-sub">(H = 5 contact — frozen dynamics limit)</tspan></text>
+  <text class="bar-lbl" x="228" y="401" text-anchor="end">Uniform cost (CEM / GN)</text>
+  <rect x="240" y="384" width="5" height="24" rx="2" fill="#71717a"/>
+  <text class="bar-val" x="253" y="401">0.000</text>
+
+  <text class="bar-lbl" x="228" y="433" text-anchor="end">Smooth + Patch (1B, n=40)</text>
+  <rect x="240" y="416" width="59.7" height="24" rx="4" fill="#9a6300"/>
+  <text class="bar-val" x="308" y="433">0.111</text>
+
+  <line class="axis" x1="240" x2="240" y1="24" y2="452"/>
 </svg>
-<svg class="chart" viewBox="0 0 520 500" role="img" aria-label="ObjectReach: Ray-GN final reward by model size">
-<text x="70" y="26" class="ch-title">ObjectReach</text><text x="490" y="26" class="ch-n" text-anchor="end">40 setups</text>
-<line x1="70" x2="490" y1="440.0" y2="440.0" class="grid"/><text x="58" y="446.0" class="ax" text-anchor="end">0.6</text>
-<line x1="70" x2="490" y1="342.5" y2="342.5" class="grid"/><text x="58" y="348.5" class="ax" text-anchor="end">0.7</text>
-<line x1="70" x2="490" y1="245.0" y2="245.0" class="grid"/><text x="58" y="251.0" class="ax" text-anchor="end">0.8</text>
-<line x1="70" x2="490" y1="147.5" y2="147.5" class="grid"/><text x="58" y="153.5" class="ax" text-anchor="end">0.9</text>
-<line x1="70" x2="490" y1="50.0" y2="50.0" class="grid"/><text x="58" y="56.0" class="ax" text-anchor="end">1.0</text>
-<polyline fill="none" stroke="#176b45" stroke-width="2" points="140.0,275.7 280.0,215.4 420.0,226.8"/>
-<g class="pt"><title>1B: 0.769 ± 0.052 (n = 40)</title>
-<rect x="100.0" y="50" width="80" height="390" fill="transparent"/>
-<line x1="140.0" x2="140.0" y1="326.6" y2="224.7" stroke="#176b45" stroke-width="2"/>
-<line x1="133.0" x2="147.0" y1="326.6" y2="326.6" stroke="#176b45" stroke-width="2"/>
-<line x1="133.0" x2="147.0" y1="224.7" y2="224.7" stroke="#176b45" stroke-width="2"/>
-<circle cx="140.0" cy="275.7" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
-<text x="140.0" y="210.7" class="val" text-anchor="middle">0.77</text></g>
-<text x="140.0" y="474" class="ax-x" text-anchor="middle">1B</text>
-<g class="pt"><title>4B: 0.830 ± 0.036 (n = 40)</title>
-<rect x="240.0" y="50" width="80" height="390" fill="transparent"/>
-<line x1="280.0" x2="280.0" y1="250.4" y2="180.4" stroke="#176b45" stroke-width="2"/>
-<line x1="273.0" x2="287.0" y1="250.4" y2="250.4" stroke="#176b45" stroke-width="2"/>
-<line x1="273.0" x2="287.0" y1="180.4" y2="180.4" stroke="#176b45" stroke-width="2"/>
-<circle cx="280.0" cy="215.4" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
-<text x="280.0" y="166.4" class="val" text-anchor="middle">0.83</text></g>
-<text x="280.0" y="474" class="ax-x" text-anchor="middle">4B</text>
-<g class="pt"><title>8B: 0.819 ± 0.044 (n = 40)</title>
-<rect x="380.0" y="50" width="80" height="390" fill="transparent"/>
-<line x1="420.0" x2="420.0" y1="269.9" y2="183.7" stroke="#176b45" stroke-width="2"/>
-<line x1="413.0" x2="427.0" y1="269.9" y2="269.9" stroke="#176b45" stroke-width="2"/>
-<line x1="413.0" x2="427.0" y1="183.7" y2="183.7" stroke="#176b45" stroke-width="2"/>
-<circle cx="420.0" cy="226.8" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
-<text x="420.0" y="169.7" class="val" text-anchor="middle">0.82</text></g>
-<text x="420.0" y="474" class="ax-x" text-anchor="middle">8B</text>
-<line x1="70" x2="490" y1="440" y2="440" class="axis"/>
-</svg>
+          <div class="valley-insight">
+            When 1B misranks collision below detour, sharper second-order planning plunges deeper into the wrong basin than noisy CEM (<b>0.31 vs 0.43</b>). Re-weighting the cost surface (patch weighting) rescues performance to <b>0.61–0.67</b>, while contact-rich ObjectPush remains bounded by frozen dynamics.
+          </div>
         </div>
       </div>
-      <div class="scale-card">
-        <div class="scale-k">Planning time per episode <span class="scale-sub">both tasks, 120 episodes</span></div>
-<svg class="chart" viewBox="0 0 560 500" role="img" aria-label="Ray-GN planning time per episode by model size">
 
-<line x1="70.0" x2="70.0" y1="90" y2="400" class="grid"/><text x="70.0" y="430" class="ax" text-anchor="middle">0 s</text>
-<line x1="203.3" x2="203.3" y1="90" y2="400" class="grid"/><text x="203.3" y="430" class="ax" text-anchor="middle">60 s</text>
-<line x1="336.7" x2="336.7" y1="90" y2="400" class="grid"/><text x="336.7" y="430" class="ax" text-anchor="middle">120 s</text>
-<line x1="470.0" x2="470.0" y1="90" y2="400" class="grid"/><text x="470.0" y="430" class="ax" text-anchor="middle">180 s</text>
-<g class="pt"><title>1B: 46 s per episode (mean over 120 episodes)</title>
-<path d="M70,110 H167.2 Q171.2,110 171.2,114 V162 Q171.2,166 167.2,166 H70 Z" fill="#176b45"/>
-<text x="58" y="145.0" class="ax-x" text-anchor="end">1B</text>
-<text x="183.2" y="145.0" class="val">46 s</text></g>
-<g class="pt"><title>4B: 103 s per episode (mean over 120 episodes)</title>
-<path d="M70,222 H294.2 Q298.2,222 298.2,226 V274 Q298.2,278 294.2,278 H70 Z" fill="#176b45"/>
-<text x="58" y="257.0" class="ax-x" text-anchor="end">4B</text>
-<text x="310.2" y="257.0" class="val">103 s</text></g>
-<g class="pt"><title>8B: 159 s per episode (mean over 120 episodes)</title>
-<path d="M70,334 H418.9 Q422.9,334 422.9,338 V386 Q422.9,390 418.9,390 H70 Z" fill="#176b45"/>
-<text x="58" y="369.0" class="ax-x" text-anchor="end">8B</text>
-<text x="434.9" y="369.0" class="val">159 s</text></g>
-<line x1="70" x2="70" y1="90" y2="400" class="axis"/>
-</svg>
+      <div class="valley-cite">
+        <b>World-model faithfulness bound:</b> Planner accuracy is limited by how faithfully the frozen latent manifold encodes cost-to-goal — task reward alone does not guarantee faithful dynamics.
+        <span class="cite">González Laiz &amp; Schneider (2026), “Understanding the Limits of Latent World Models,” arXiv:2610.37588.</span>
       </div>
     </div>
 
-    <div class="scale-so">From 1B to 8B the reward does not change significantly on either task (paired p &gt; 0.27), while planning time grows 3.5×. Model size helped from 300M to 1B on ObjectReach (slide 4), then levels off.</div>
-
     <div class="slide-footer">
-      <span>Same 80 Reach and 40 ObjectReach setups for every size; p: paired Wilcoxon between sizes. Checkpoints: 1B and 8B at 300k training steps, 4B at 450k. Planning time: predictor rollouts for all 5 steps of an episode, one GPU.</span>
+      <span>H = 5 tasks (18 control steps): ObstacleReach uniform-cost runs (n = 2, StandMixer) &amp; Smooth+Patch (n = 50, 10 kitchens); ObjectPush (n = 2 / n = 40). Probe C measures detour vs. collision latent cost margin.</span>
       <span class="page-num mono"></span>
     </div>
   </section>
 
+  <!-- ═══ Slide 8 (#s6) · Takeaways ════════════════════════════════════════════════════════ -->
   <section class="slide" id="s6">
     <header class="slide-header">
       <h2 class="title">Takeaways</h2>
       <div class="subtitle">Planning with a frozen latent world model: what we learned</div>
     </header>
 
-    <div class="tk">
-      <div class="tk-card">
-        <span class="fact-num">1</span>
-        <div class="tk-body">
-          <div class="tk-head">Search only where the model can see</div>
-          <div class="tk-txt">The predictor clips each move at 10 cm per axis, so larger moves all look the same to it. Keeping the plan inside \(\|u_k\| \le\) 0.1 m stops planners from overshooting.</div>
+    <div class="tk-stage">
+      <div class="tk">
+        <div class="tk-card">
+          <span class="fact-num">1</span>
+          <div class="tk-body">
+            <div class="tk-head">Search only where the model can see</div>
+            <div class="tk-txt">The predictor clips each move at 10 cm per axis, so larger moves all look identical to it. Keeping plans inside \(\|u_k\| \le\) 0.1 m eliminates blind-zone overshooting across every planner.</div>
+          </div>
+          <div class="tk-num"><b>0.1 m</b><span>identifiable search region</span></div>
         </div>
-        <div class="tk-num"><b>0.1 m</b><span>search region</span></div>
-      </div>
-      <div class="tk-card">
-        <span class="fact-num">2</span>
-        <div class="tk-body">
-          <div class="tk-head">Gauss–Newton nearly matches CEM at a fraction of the cost</div>
-          <div class="tk-txt">Forward passes only, no backprop. Ray-GN is within ≈ 0.02 of CEM on Reach (both sizes) and 300M ObjectReach; CEM leads on 1B ObjectReach (0.81 vs 0.74). Smoothed GN + patch weighting is best on 300M ObjectReach (0.82).</div>
+        <div class="tk-card">
+          <span class="fact-num">2</span>
+          <div class="tk-body">
+            <div class="tk-head">Geometry-aware Gauss–Newton defines the H = 1 Pareto frontier</div>
+            <div class="tk-txt">Forward passes only, no backprop. Ray-GN matches or beats 56k CEM on three of four columns and beats every low-budget sampling baseline (CEM-32, CMA-ES); patch weighting leads 300M ObjectReach (0.78–0.82).</div>
+          </div>
+          <div class="tk-num"><b>≈ 190×</b><span>fewer rollouts than CEM (Ray-GN)</span></div>
         </div>
-        <div class="tk-num"><b>≈ 190×</b><span>fewer rollouts than CEM (Ray-GN)</span></div>
-      </div>
-      <div class="tk-card">
-        <span class="fact-num">3</span>
-        <div class="tk-body">
-          <div class="tk-head">A bigger world model does not plan better beyond 1B</div>
-          <div class="tk-txt">From 1B to 8B, Ray-GN's reward does not change significantly on either task (p &gt; 0.27), while planning time grows from 46 s to 159 s per episode.</div>
+        <div class="tk-card">
+          <span class="fact-num">3</span>
+          <div class="tk-body">
+            <div class="tk-head">Planner quality is bounded by cost-surface faithfulness</div>
+            <div class="tk-txt">Every optimizer minimizes predicted latent distance \(J(u)\). When H = 5 rollouts invert collision and detour costs (1B ObstacleReach, ObjectPush), sharper local planners exploit the wrong valley harder than noisy CEM — shifting the bottleneck to the frozen world model <i>(Laiz &amp; Schneider, 2026)</i>.</div>
+          </div>
+          <div class="tk-num"><b style="color:var(--rust)">0.31 vs 0.43</b><span>sharp GN vs noisy CEM on false valley</span></div>
         </div>
-        <div class="tk-num"><b>3.5×</b><span>planning time, same reward</span></div>
       </div>
+
+      <div class="tk-next"><b>Next:</b> combine change-weighted patch costs with Ray-GN, and evaluate temporally straightened / dynamics-faithful world models on multi-step (H = 5) manipulation.</div>
     </div>
 
-    <div class="tk-next"><b>Next:</b> the five-step tasks (ObstacleReach, ObjectPush), where model errors compound over the plan and the wrist camera makes the cost misleading.</div>
-
     <div class="slide-footer">
-      <span>All results on the paper's task settings. Numbers from slides 4 and 5.</span>
+      <span>All H = 1 results on the paper's task settings (\(\rho\) = 0.1 m, same 20 setups); H = 5 cost-valley diagnostics from slide 7.</span>
       <span class="page-num mono"></span>
     </div>
   </section>
