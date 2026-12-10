@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Action Optimization in Frozen Latent World Models: Geometry-Aware Planning on RoboJEPA</title>
+  <link rel="stylesheet" href="../assets/vendor/fonts.css">
+  <link rel="stylesheet" href="../assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="viewport">
+
+  <!-- ═══ Slide 1 · Title, architecture, tasks ═══════════════════════════════════════════════ -->
+  <section class="slide" id="s1">
+    <header class="slide-header">
+      <h1 class="title">Action Optimization in Frozen Latent World Models: <span style="font-weight:400">Geometry Aware Planning on RoboJEPA</span></h1>
+      <div class="authors">Ashesh Kaji<span class="sep">|</span>Siddarth Nilol<span class="sep">|</span>Mingyuan Yan<span class="sep">|</span>Jetasri Gupta<span class="sep">|</span>Yazan Matarweh</div>
+      <div class="affil">ROB-GY 6323 · NYU Tandon · Fall 2026</div>
+    </header>
+
+    <div class="arch">
+      <!-- panels -->
+      <div class="panel frozen" style="left:28px; top:0; width:982px; height:580px;"></div>
+      <div class="panel planner" style="left:1070px; top:0; width:380px; height:580px;"></div>
+      <div class="panel robot" style="left:1490px; top:0; width:334px; height:580px;"></div>
+
+      <div class="panel-tag tag-frozen" style="left:48px; top:12px;">Frozen world model: RoboJEPA <span class="note">· weights fixed, never retrained</span></div>
+      <div class="panel-tag tag-planner" style="left:1092px; top:12px;">Planner: the only part we change</div>
+      <div class="panel-tag tag-robot" style="left:1510px; top:12px;">Robot in RoboCasa simulation</div>
+
+      <!-- inputs -->
+      <div class="group" style="left:48px; top:52px; width:334px;">
+        <div class="group-label">Current view \(o_t\)</div>
+        <div class="thumbs">
+          <div class="thumb"><img src="../assets/media/obs_side.png" alt="side camera, current"><span>side camera</span></div>
+          <div class="thumb"><img src="../assets/media/obs_wrist.png" alt="wrist camera, current"><span>wrist camera</span></div>
+        </div>
+      </div>
+      <div class="chip" style="left:48px; top:238px; width:334px; height:36px;">\(s\) · proprioception <span style="color:var(--ink-3)">(used on the H = 5 tasks)</span></div>
+      <div class="group goal" style="left:48px; top:360px; width:334px;">
+        <div class="group-label">Goal image \(o_{\text{goal}}\)</div>
+        <div class="thumbs">
+          <div class="thumb"><img src="../assets/media/goal_side.png" alt="side camera, goal"><span>side camera</span></div>
+          <div class="thumb"><img src="../assets/media/goal_wrist.png" alt="wrist camera, goal"><span>wrist camera</span></div>
+        </div>
+      </div>
+
+      <!-- encoder -->
+      <div class="block" style="left:418px; top:82px; width:170px; height:120px;">
+        <div class="name">Encoder \(E\)</div>
+        <div class="sub">V-JEPA 2.1-G, per camera: 15×20 patches, 1664-d</div>
+      </div>
+      <div class="block" style="left:418px; top:390px; width:170px; height:120px;">
+        <div class="name">Encoder \(E\)</div>
+        <div class="sub">same encoder, goal encoded once</div>
+      </div>
+      <div class="tokens" style="left:606px; top:110px;"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="token-label c-cobalt" style="left:591px; top:180px;">\(z_t\)</div>
+      <div class="tokens goal" style="left:606px; top:418px;"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="token-label c-ochre" style="left:591px; top:488px;">\(z_{\text{goal}}\)</div>
+
+      <!-- predictor -->
+      <div class="block" style="left:668px; top:52px; width:322px; height:230px;">
+        <div class="name">Predictor \(P\)</div>
+        <div class="sub">action-conditioned transformer; context: frames \(t{-}1, t\), the move \(a_{t-1}\) between them, then its own predictions</div>
+        <div class="eq" style="font-size:15.5px; white-space:nowrap; margin-left:-2px;">\(\hat z_{t+k+1} = P\big(z_{t-1:t},\, \hat z_{t+1:t+k},\, a_{t-1},\, u_{0:k}\big)\)</div>
+        <div class="sub" style="margin-top:8px;">rolls out \(H\) steps (\(H = 1\) or \(5\))<br>sizes we run: <span class="mono" style="white-space:nowrap">300M · 1B · 4B · 8B</span></div>
+      </div>
+
+      <!-- cost -->
+      <div class="block cost" style="left:668px; top:360px; width:322px; height:180px;">
+        <div class="name">Cost \(J\): distance to goal</div>
+        <div class="eq">\(J(u) = \sum_v w_v \big\| \hat z^{(v)}_{t+H} - z^{(v)}_{\text{goal}} \big\|_1\)</div>
+        <div class="sub" style="margin-top:8px;">\(v\) = side, wrist; \(w_v = \tfrac12\)<br>ℓ1 averaged over patch features</div>
+      </div>
+
+      <!-- planner -->
+      <div class="planner-body" style="left:1070px; width:380px; top:58px;">
+        <div class="objective">\(u^\star = \arg\min_{u}\; J(u)\)</div>
+        <div class="objective-sub">\(u = (u_0, \dots, u_{H-1})\), one gripper move<br>\(u_k = \Delta(x, y, z)\) per step, with \(\|u_k\| \le \rho\)</div>
+        <div class="methods">
+          <div class="method baseline">
+            <div class="fam">Sampling: CEM <span class="who">the paper's planner</span></div>
+            <div class="how">1,024 random plans × 10–15 rounds, refit to the best 20</div>
+          </div>
+          <div class="method">
+            <div class="fam">Gradient: Adam, L-BFGS</div>
+            <div class="how">backpropagate \(J\) through \(P\)</div>
+          </div>
+          <div class="method">
+            <div class="fam">Gauss–Newton</div>
+            <div class="how">Jacobian of the residual from finite differences or random smoothing: forward passes only</div>
+          </div>
+        </div>
+        <div class="planner-foot">Cost of planning = predictor rollouts</div>
+      </div>
+
+      <!-- robot -->
+      <video class="robot-img" style="left:1510px; top:56px;" src="../assets/media/obstacle_cem_dual_s1.mp4" poster="../assets/media/obstacle_cem_dual_s1_final.png" muted loop playsinline autoplay></video>
+      <div class="thumb-cap" style="left:1510px; top:280px; width:294px;">ObstacleReach episode, side camera</div>
+      <div class="robot-text" style="left:1510px; top:318px; width:294px;">
+        <b>Execute only the first action \(u^\star_0\)</b>, observe the new camera images, then plan again.<br><br>
+        Franka Panda on a mobile base, held-out kitchens. An episode is 5 control steps (\(H = 1\)) or 18 (\(H = 5\)).
+      </div>
+
+      <!-- wires -->
+      <svg class="wires" viewBox="0 0 1824 628">
+        <defs>
+          <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#52525b"/>
+          </marker>
+          <marker id="ah-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#164b9a"/>
+          </marker>
+          <marker id="ah-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#9a6300"/>
+          </marker>
+          <marker id="ah-e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#176b45"/>
+          </marker>
+        </defs>
+        <g fill="none" stroke-width="2.5">
+          <!-- observation path -->
+          <path d="M382,142 H414" stroke="#52525b" marker-end="url(#ah)"/>
+          <path d="M588,142 H602" stroke="#164b9a" marker-end="url(#ah-c)"/>
+          <path d="M638,142 H664" stroke="#164b9a" marker-end="url(#ah-c)"/>
+          <path d="M382,256 H664" stroke="#52525b" marker-end="url(#ah)"/>
+          <!-- goal path -->
+          <path d="M382,450 H414" stroke="#9a6300" marker-end="url(#ah-o)"/>
+          <path d="M588,450 H602" stroke="#9a6300" marker-end="url(#ah-o)"/>
+          <path d="M638,450 H664" stroke="#9a6300" marker-end="url(#ah-o)"/>
+          <!-- predictor -> cost -->
+          <path d="M829,282 V356" stroke="#164b9a" marker-end="url(#ah-c)"/>
+          <!-- inner optimization loop -->
+          <path d="M990,450 H1066" stroke="#176b45" marker-end="url(#ah-e)"/>
+          <path d="M1070,167 H994" stroke="#176b45" marker-end="url(#ah-e)"/>
+          <!-- planner -> robot -->
+          <path d="M1450,300 H1486" stroke="#176b45" marker-end="url(#ah-e)"/>
+          <!-- MPC loop -->
+          <path d="M1657,580 V606 H10 V142 H44" stroke="#52525b" stroke-dasharray="7 6" marker-end="url(#ah)"/>
+        </g>
+      </svg>
+
+      <div class="wire-label on-panel" style="left:839px; top:305px;">\(\hat z_{t+H}\)</div>
+      <div class="wire-label" style="left:1004px; top:412px; background:none;">\(J(u)\)</div>
+      <div class="wire-label" style="left:997px; top:128px; background:none;">\(u\)</div>
+      <div class="wire-label" style="left:1452px; top:262px; background:none;">\(u^\star_0\)</div>
+      <div class="wire-label" style="left:640px; top:594px;">MPC loop: execute \(u^\star_0\), observe \(o_{t+1}\), plan again</div>
+    </div>
+
+    <div class="tasks-caption">
+      <span><b>Four RoboCasa tasks</b> (the paper's settings, held-out kitchens)</span>
+      <span>Score: reward \(r_t = \max(0,\, 1 - d_t / d_0)\), \(d\) = distance of the tracked point to its goal</span>
+    </div>
+    <div class="tasks">
+      <div class="task">
+        <div class="task-head"><span class="task-name">Reach</span><span class="task-h">H = 1 · 5 steps</span></div>
+        <div class="task-desc">Move the gripper to a goal position in an empty kitchen.</div>
+        <div class="task-meta">start–goal 0.25–0.35 m · tracks the gripper</div>
+      </div>
+      <div class="task">
+        <div class="task-head"><span class="task-name">ObjectReach</span><span class="task-h">H = 1 · 5 steps</span></div>
+        <div class="task-desc">Carry a grasped banana, can or mug to a goal position.</div>
+        <div class="task-meta">start–goal 0.11–0.26 m · tracks the object</div>
+      </div>
+      <div class="task">
+        <div class="task-head"><span class="task-name">ObstacleReach</span><span class="task-h">H = 5 · 18 steps</span></div>
+        <div class="task-desc">Reach a goal past an appliance that blocks the straight path.</div>
+        <div class="task-meta">start–goal 0.25–0.50 m · tracks the gripper</div>
+      </div>
+      <div class="task">
+        <div class="task-head"><span class="task-name">ObjectPush</span><span class="task-h">H = 5 · 18 steps</span></div>
+        <div class="task-desc">Push a flour bag to a goal position with the closed gripper.</div>
+        <div class="task-meta">push within a 60° forward cone · tracks the object</div>
+      </div>
+    </div>
+
+    <div class="slide-footer" style="bottom:12px; justify-content:flex-end;"><span class="page-num mono"></span></div>
+  </section>
+
+  <!-- ═══ Slide 2 · Why this optimization is hard ═════════════════════════════════════════ -->
+  <section class="slide" id="s2">
+    <header class="slide-header">
+      <h2 class="title">Why is planning in this latent space hard?</h2>
+      <div class="subtitle">Two things about the cost \(J(u)\) that any planner has to deal with</div>
+    </header>
+
+    <div class="facts two">
+      <div class="fact">
+        <div class="fact-head"><span class="fact-num">1</span>Sampling is expensive</div>
+        <svg class="sketch" viewBox="0 0 460 290">
+  <text x="0" y="40" class="sk-lab" fill="#52525b">rollouts per episode</text>
+  <rect x="0" y="56" width="440" height="40" rx="6" fill="#b43427"/>
+  <text x="14" y="83" class="sk-bar" fill="#fff">CEM (paper)</text>
+  <text x="426" y="83" class="sk-bar" fill="#fff" text-anchor="end">56,320</text>
+  <text x="0" y="146" class="sk-lab" fill="#52525b">per control step</text>
+  <g fill="#e9c6c1"><rect x="4.0" y="160.0" width="10" height="10" rx="2"/><rect x="17.6" y="160.0" width="10" height="10" rx="2"/><rect x="31.2" y="160.0" width="10" height="10" rx="2"/><rect x="44.8" y="160.0" width="10" height="10" rx="2"/><rect x="58.4" y="160.0" width="10" height="10" rx="2"/><rect x="72.0" y="160.0" width="10" height="10" rx="2"/><rect x="85.6" y="160.0" width="10" height="10" rx="2"/><rect x="99.2" y="160.0" width="10" height="10" rx="2"/><rect x="112.8" y="160.0" width="10" height="10" rx="2"/><rect x="126.4" y="160.0" width="10" height="10" rx="2"/><rect x="140.0" y="160.0" width="10" height="10" rx="2"/><rect x="153.6" y="160.0" width="10" height="10" rx="2"/><rect x="167.2" y="160.0" width="10" height="10" rx="2"/><rect x="180.8" y="160.0" width="10" height="10" rx="2"/><rect x="194.4" y="160.0" width="10" height="10" rx="2"/><rect x="208.0" y="160.0" width="10" height="10" rx="2"/><rect x="221.6" y="160.0" width="10" height="10" rx="2"/><rect x="235.2" y="160.0" width="10" height="10" rx="2"/><rect x="248.8" y="160.0" width="10" height="10" rx="2"/><rect x="262.4" y="160.0" width="10" height="10" rx="2"/><rect x="276.0" y="160.0" width="10" height="10" rx="2"/><rect x="289.6" y="160.0" width="10" height="10" rx="2"/><rect x="303.2" y="160.0" width="10" height="10" rx="2"/><rect x="316.8" y="160.0" width="10" height="10" rx="2"/><rect x="330.4" y="160.0" width="10" height="10" rx="2"/><rect x="344.0" y="160.0" width="10" height="10" rx="2"/><rect x="357.6" y="160.0" width="10" height="10" rx="2"/><rect x="371.2" y="160.0" width="10" height="10" rx="2"/><rect x="384.8" y="160.0" width="10" height="10" rx="2"/><rect x="398.4" y="160.0" width="10" height="10" rx="2"/><rect x="412.0" y="160.0" width="10" height="10" rx="2"/><rect x="425.6" y="160.0" width="10" height="10" rx="2"/><rect x="4.0" y="173.6" width="10" height="10" rx="2"/><rect x="17.6" y="173.6" width="10" height="10" rx="2"/><rect x="31.2" y="173.6" width="10" height="10" rx="2"/><rect x="44.8" y="173.6" width="10" height="10" rx="2"/><rect x="58.4" y="173.6" width="10" height="10" rx="2"/><rect x="72.0" y="173.6" width="10" height="10" rx="2"/><rect x="85.6" y="173.6" width="10" height="10" rx="2"/><rect x="99.2" y="173.6" width="10" height="10" rx="2"/><rect x="112.8" y="173.6" width="10" height="10" rx="2"/><rect x="126.4" y="173.6" width="10" height="10" rx="2"/><rect x="140.0" y="173.6" width="10" height="10" rx="2"/><rect x="153.6" y="173.6" width="10" height="10" rx="2"/><rect x="167.2" y="173.6" width="10" height="10" rx="2"/><rect x="180.8" y="173.6" width="10" height="10" rx="2"/><rect x="194.4" y="173.6" width="10" height="10" rx="2"/><rect x="208.0" y="173.6" width="10" height="10" rx="2"/><rect x="221.6" y="173.6" width="10" height="10" rx="2"/><rect x="235.2" y="173.6" width="10" height="10" rx="2"/><rect x="248.8" y="173.6" width="10" height="10" rx="2"/><rect x="262.4" y="173.6" width="10" height="10" rx="2"/><rect x="276.0" y="173.6" width="10" height="10" rx="2"/><rect x="289.6" y="173.6" width="10" height="10" rx="2"/><rect x="303.2" y="173.6" width="10" height="10" rx="2"/><rect x="316.8" y="173.6" width="10" height="10" rx="2"/><rect x="330.4" y="173.6" width="10" height="10" rx="2"/><rect x="344.0" y="173.6" width="10" height="10" rx="2"/><rect x="357.6" y="173.6" width="10" height="10" rx="2"/><rect x="371.2" y="173.6" width="10" height="10" rx="2"/><rect x="384.8" y="173.6" width="10" height="10" rx="2"/><rect x="398.4" y="173.6" width="10" height="10" rx="2"/><rect x="412.0" y="173.6" width="10" height="10" rx="2"/><rect x="425.6" y="173.6" width="10" height="10" rx="2"/><rect x="4.0" y="187.2" width="10" height="10" rx="2"/><rect x="17.6" y="187.2" width="10" height="10" rx="2"/><rect x="31.2" y="187.2" width="10" height="10" rx="2"/><rect x="44.8" y="187.2" width="10" height="10" rx="2"/><rect x="58.4" y="187.2" width="10" height="10" rx="2"/><rect x="72.0" y="187.2" width="10" height="10" rx="2"/><rect x="85.6" y="187.2" width="10" height="10" rx="2"/><rect x="99.2" y="187.2" width="10" height="10" rx="2"/><rect x="112.8" y="187.2" width="10" height="10" rx="2"/><rect x="126.4" y="187.2" width="10" height="10" rx="2"/><rect x="140.0" y="187.2" width="10" height="10" rx="2"/><rect x="153.6" y="187.2" width="10" height="10" rx="2"/><rect x="167.2" y="187.2" width="10" height="10" rx="2"/><rect x="180.8" y="187.2" width="10" height="10" rx="2"/><rect x="194.4" y="187.2" width="10" height="10" rx="2"/><rect x="208.0" y="187.2" width="10" height="10" rx="2"/><rect x="221.6" y="187.2" width="10" height="10" rx="2"/><rect x="235.2" y="187.2" width="10" height="10" rx="2"/><rect x="248.8" y="187.2" width="10" height="10" rx="2"/><rect x="262.4" y="187.2" width="10" height="10" rx="2"/><rect x="276.0" y="187.2" width="10" height="10" rx="2"/><rect x="289.6" y="187.2" width="10" height="10" rx="2"/><rect x="303.2" y="187.2" width="10" height="10" rx="2"/><rect x="316.8" y="187.2" width="10" height="10" rx="2"/><rect x="330.4" y="187.2" width="10" height="10" rx="2"/><rect x="344.0" y="187.2" width="10" height="10" rx="2"/><rect x="357.6" y="187.2" width="10" height="10" rx="2"/><rect x="371.2" y="187.2" width="10" height="10" rx="2"/><rect x="384.8" y="187.2" width="10" height="10" rx="2"/><rect x="398.4" y="187.2" width="10" height="10" rx="2"/><rect x="412.0" y="187.2" width="10" height="10" rx="2"/><rect x="425.6" y="187.2" width="10" height="10" rx="2"/><rect x="4.0" y="200.8" width="10" height="10" rx="2"/><rect x="17.6" y="200.8" width="10" height="10" rx="2"/><rect x="31.2" y="200.8" width="10" height="10" rx="2"/><rect x="44.8" y="200.8" width="10" height="10" rx="2"/><rect x="58.4" y="200.8" width="10" height="10" rx="2"/><rect x="72.0" y="200.8" width="10" height="10" rx="2"/><rect x="85.6" y="200.8" width="10" height="10" rx="2"/><rect x="99.2" y="200.8" width="10" height="10" rx="2"/><rect x="112.8" y="200.8" width="10" height="10" rx="2"/><rect x="126.4" y="200.8" width="10" height="10" rx="2"/><rect x="140.0" y="200.8" width="10" height="10" rx="2"/><rect x="153.6" y="200.8" width="10" height="10" rx="2"/><rect x="167.2" y="200.8" width="10" height="10" rx="2"/><rect x="180.8" y="200.8" width="10" height="10" rx="2"/><rect x="194.4" y="200.8" width="10" height="10" rx="2"/><rect x="208.0" y="200.8" width="10" height="10" rx="2"/><rect x="221.6" y="200.8" width="10" height="10" rx="2"/><rect x="235.2" y="200.8" width="10" height="10" rx="2"/><rect x="248.8" y="200.8" width="10" height="10" rx="2"/><rect x="262.4" y="200.8" width="10" height="10" rx="2"/><rect x="276.0" y="200.8" width="10" height="10" rx="2"/><rect x="289.6" y="200.8" width="10" height="10" rx="2"/><rect x="303.2" y="200.8" width="10" height="10" rx="2"/><rect x="316.8" y="200.8" width="10" height="10" rx="2"/><rect x="330.4" y="200.8" width="10" height="10" rx="2"/><rect x="344.0" y="200.8" width="10" height="10" rx="2"/><rect x="357.6" y="200.8" width="10" height="10" rx="2"/><rect x="371.2" y="200.8" width="10" height="10" rx="2"/><rect x="384.8" y="200.8" width="10" height="10" rx="2"/><rect x="398.4" y="200.8" width="10" height="10" rx="2"/><rect x="412.0" y="200.8" width="10" height="10" rx="2"/><rect x="425.6" y="200.8" width="10" height="10" rx="2"/></g>
+  <text x="0" y="244" class="sk-lab" fill="#52525b">1,024 random plans × 10–15 rounds</text>
+  <text x="0" y="272" class="sk-lab" fill="#52525b">≈ 16 min of planning per episode (1B)</text>
+</svg>
+        <div class="fact-line">The paper's planner tries thousands of random plans and keeps the best.</div>
+        <div class="fact-so">→ use the local slope of \(J\) instead</div>
+      </div>
+
+      <div class="fact">
+        <div class="fact-head"><span class="fact-num">2</span>The model is blind beyond 10 cm</div>
+        <svg class="sketch" viewBox="0 0 460 290">
+  <defs><marker id="ar-k" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#71717a"/></marker></defs>
+  <rect x="30" y="20" width="133" height="220" fill="#fbf0ee"/>
+  <rect x="297" y="20" width="133" height="220" fill="#fbf0ee"/>
+  <text x="96" y="228" class="sk-lab" text-anchor="middle" fill="#b43427">blind</text>
+  <text x="363" y="228" class="sk-lab" text-anchor="middle" fill="#b43427">blind</text>
+  <line x1="30" y1="130" x2="430" y2="130" stroke="#dfdbd2" stroke-width="1.5"/>
+  <line x1="230" y1="20" x2="230" y2="240" stroke="#dfdbd2" stroke-width="1.5"/>
+  <line x1="30" y1="230" x2="430" y2="30" stroke="#a1a1aa" stroke-width="2.5" stroke-dasharray="7 5"/>
+  <path d="M30,163 L163,163 L297,97 L430,97" fill="none" stroke="#164b9a" stroke-width="3.5"/>
+  <text x="352" y="46" class="sk-lab" text-anchor="end" fill="#52525b">robot moves</text>
+  <text x="424" y="124" class="sk-lab" text-anchor="end" fill="#164b9a">model sees</text>
+  <text x="163" y="260" class="sk-axis" text-anchor="middle">−10</text>
+  <text x="297" y="260" class="sk-axis" text-anchor="middle">+10</text>
+  <text x="30" y="260" class="sk-axis" text-anchor="middle">−30</text>
+  <text x="430" y="260" class="sk-axis" text-anchor="middle">+30</text>
+  <text x="230" y="282" class="sk-axis" text-anchor="middle">commanded move along one axis (cm)</text>
+</svg>
+        <div class="fact-line">The model clips each move at ±10 cm per axis, but the robot executes it in full. With the paper's 30 cm search radius, <b>39–66%</b> of ObjectReach moves land in the blind zone and lose reward.</div>
+        <div class="fact-so">→ search only where the model can see</div>
+      </div>
+
+    </div>
+
+    <div class="slide-footer">
+      <span>Fact 1: official CEM, ObjectReach, 1B (967 s per episode). Fact 2: Reach and ObjectReach only (the H = 5 tasks have no clip); official-script settings, 20 setups, CEM and L-BFGS, 300M and 1B.</span>
+      <span class="page-num mono"></span>
+    </div>
+  </section>
+
+  <!-- ═══ Slide 3 · Method: geometry-aware Gauss–Newton ═══════════════════════════════════ -->
+  <section class="slide" id="s3">
+    <header class="slide-header">
+      <h2 class="title">Our approach: Gauss–Newton inside the region the model can see</h2>
+      <div class="subtitle">Fit a local linear model of the predictor from forward passes only, then take one informed step</div>
+    </header>
+
+    <div class="core four">
+      <div class="core-step">
+        <div class="core-k">1 · Residual</div>
+        <div class="core-eq">\(r(u) = \hat z_{t+H}(u) - z_{\text{goal}}\)</div>
+        <div class="core-txt">one entry per patch feature; \(J\) is its weighted size</div>
+      </div>
+      <div class="core-arrow">→</div>
+      <div class="core-step">
+        <div class="core-k">2 · Estimate the slope \(G\)</div>
+        <div class="core-eq">\(G = \partial r / \partial u\)</div>
+        <div class="core-txt">from extra forward passes only, no backprop; how is variant-specific ↓</div>
+      </div>
+      <div class="core-arrow">→</div>
+      <div class="core-step">
+        <div class="core-k">3 · Gauss–Newton direction</div>
+        <div class="core-eq">\(d = -(G^\top W G + \lambda I)^{-1} G^\top W\, r\)</div>
+        <div class="core-txt">best step for the linear model \(r(u + d) \approx r(u) + G\,d\)</div>
+      </div>
+      <div class="core-arrow">→</div>
+      <div class="core-step">
+        <div class="core-k">4 · Step, kept visible</div>
+        <div class="core-eq">\(u \leftarrow \Pi\big(u + \alpha\, d\big)\)</div>
+        <div class="core-txt">\(\Pi\): project onto \(\|u_k\| \le \rho\), the visible region; step size is variant-specific ↓</div>
+      </div>
+    </div>
+
+    <div class="variants">
+      <div class="variant">
+        <div class="variant-head"><span class="variant-name">Ray-GN</span><span class="variant-cost mono">≈ 300 rollouts / episode</span></div>
+        <div class="variant-body">
+          <figure class="vfig">
+            <img src="../assets/media/ray_gn_3d.png" alt="Ray-GN: six step lengths along the Gauss–Newton direction, lifted onto a curved cost surface">
+            <figcaption><span style="color:var(--rust)">red:</span> the linear model's 1× step stops short · <span style="color:var(--emerald)">green:</span> the 6 tried lengths, best \(\alpha^\star\)</figcaption>
+          </figure>
+          <ul class="variant-list">
+            <li><span class="stepref">2</span><b>Slope:</b> nudge each action coordinate by ±2 cm (finite differences)</li>
+            <li><span class="stepref">4</span><b>Step length:</b> try 6 values of \(\alpha\), from ¼× to 16×, in one batch; keep the one with the lowest \(J\)</li>
+          </ul>
+        </div>
+      </div>
+      <div class="variant">
+        <div class="variant-head"><span class="variant-name">Smoothed GN + patch weighting</span><span class="variant-cost mono">≈ 1,900 rollouts / episode</span></div>
+        <div class="variant-body">
+          <svg class="vsketch" viewBox="0 0 470 400">
+  <defs><marker id="ar-b2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#176b45"/></marker></defs>
+  <circle cx="170" cy="190" r="130" fill="#f7f9fd" stroke="#9db6dc" stroke-width="2.5" stroke-dasharray="8 6"/>
+  <circle cx="170" cy="190" r="65" fill="none" stroke="#9db6dc" stroke-width="2" stroke-dasharray="3 5"/>
+  <circle cx="157.2" cy="215.6" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="158.7" cy="174.2" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="123.5" cy="179.3" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="225.6" cy="211.2" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="221.8" cy="202.4" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="189.7" cy="199.3" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="86.7" cy="232.8" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="195.3" cy="214.9" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="85.4" cy="102.8" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="125.5" cy="166.6" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="185.3" cy="187.7" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="196.0" cy="157.9" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="185.4" cy="209.7" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="136.9" cy="275.9" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="197.8" cy="249.9" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="139.0" cy="153.0" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="152.8" cy="184.7" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="201.6" cy="202.4" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="147.6" cy="142.2" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="144.0" cy="251.0" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="129.6" cy="202.2" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="191.3" cy="115.5" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="172.4" cy="255.3" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="69.3" cy="173.9" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="164.7" cy="149.1" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="194.9" cy="186.9" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="96.8" cy="231.4" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="203.5" cy="237.3" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="242.0" cy="208.1" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="176.0" cy="125.0" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="200.8" cy="159.4" r="5.5" fill="#164b9a" opacity="0.5"/><circle cx="147.4" cy="126.8" r="5.5" fill="#164b9a" opacity="0.5"/>
+  <line x1="170" y1="190" x2="256" y2="132" stroke="#176b45" stroke-width="4" marker-end="url(#ar-b2)"/>
+  <circle cx="170" cy="190" r="8.5" fill="#18181b"/>
+  <text x="170" y="354" class="vs-axis" text-anchor="middle">random nearby plans; the spread narrows</text>
+  <rect x="338" y="124" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="364" y="124" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="390" y="124" width="22" height="22" rx="3" fill="#176b45" opacity="0.30"/><rect x="416" y="124" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="442" y="124" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="338" y="150" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="364" y="150" width="22" height="22" rx="3" fill="#176b45" opacity="0.38"/><rect x="390" y="150" width="22" height="22" rx="3" fill="#176b45" opacity="0.91"/><rect x="416" y="150" width="22" height="22" rx="3" fill="#176b45" opacity="0.74"/><rect x="442" y="150" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="338" y="176" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="364" y="176" width="22" height="22" rx="3" fill="#176b45" opacity="0.47"/><rect x="390" y="176" width="22" height="22" rx="3" fill="#176b45" opacity="1.00"/><rect x="416" y="176" width="22" height="22" rx="3" fill="#176b45" opacity="0.82"/><rect x="442" y="176" width="22" height="22" rx="3" fill="#176b45" opacity="0.30"/><rect x="338" y="202" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="364" y="202" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/><rect x="390" y="202" width="22" height="22" rx="3" fill="#176b45" opacity="0.38"/><rect x="416" y="202" width="22" height="22" rx="3" fill="#176b45" opacity="0.30"/><rect x="442" y="202" width="22" height="22" rx="3" fill="#176b45" opacity="0.21"/>
+  <text x="401" y="108" class="vs-axis" text-anchor="middle">patch weights</text>
+</svg>
+          <ul class="variant-list">
+            <li><span class="stepref">1</span><b>Patch weighting:</b> image patches that differ between the start and goal images count more in \(J\)</li>
+            <li><span class="stepref">2</span><b>Slope:</b> fit \(G\) to 32 random nearby plans; their spread starts at 20 cm and narrows each iteration</li>
+            <li><span class="stepref">4</span><b>Step size:</b> try 5 damping levels \(\lambda\) in one batch; keep the best</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="slide-footer">
+      <span>\(W\): per-feature weights (Ray-GN: reweighting so the step lowers the ℓ1 cost \(J\); smoothed GN: the patch weights). \(\lambda\): damping. \(\rho\) = 0.10 m on Reach and ObjectReach, 0.30 m on the H = 5 tasks. Rollout counts: H = 1 tasks.</span>
+      <span class="page-num mono"></span>
+    </div>
+  </section>
+
+  <section class="slide" id="s4">
+    <header class="slide-header">
+      <h2 class="title">Results on the one-step tasks (H = 1)</h2>
+      <div class="subtitle">Final reward \(r_T\), mean over setups (1 = at the goal). Paper's task settings, search region \(\rho\) = 0.1 m.</div>
+    </header>
+
+    <div class="rbox">
+      <table class="res big">
+        <thead>
+          <tr><th rowspan="2" class="l">Planner</th><th colspan="2" class="grp">300M</th><th colspan="2" class="grp">1B</th><th rowspan="2">Rollouts / episode</th></tr>
+          <tr><th>Reach</th><th>ObjectReach</th><th>Reach</th><th>ObjectReach</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="l">Ray-GN</td><td>0.862</td><td>0.673</td><td class="best">0.885</td><td class="best">0.741</td><td class="mono">≈ 300</td></tr>
+          <tr><td class="l">Smoothed GN + patch weighting</td><td class="best">0.882<sup>*</sup></td><td class="best">0.817</td><td>0.820<sup>*</sup></td><td>0.712</td><td class="mono">≈ 1,900</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="rbottom">
+      <figure class="rt-fig rt-vid">
+        <div class="vid-pair">
+          <div><img src="../assets/media/raygn_objreach_1b_s379_goal.png" alt="goal image"><span>goal</span></div>
+          <div><video src="../assets/media/raygn_objreach_1b_s379.mp4" poster="../assets/media/raygn_objreach_1b_s379_poster.png" muted loop playsinline></video><span>Ray-GN, 5 steps</span></div>
+        </div>
+        <figcaption>Ray-GN, 1B, ObjectReach, side camera. The can ends 0.1 cm from its goal (\(r_T\) = 0.99) after 5 steps and ≈ 300 rollouts.</figcaption>
+      </figure>
+      <div class="rt-so">Both Gauss–Newton variants plan with forward passes only, no backprop. Ray-GN is cheapest and improves from 300M to 1B on ObjectReach (p = 0.028); patch weighting is best on 300M at 7× Ray-GN's rollouts.</div>
+    </div>
+
+    <div class="slide-footer">
+      <span>Ray-GN and smoothed GN ObjectReach: the same 20 setups (seeds 375–991). <sup>*</sup>Reach, 80 setups. Bold: best per column. p: paired Wilcoxon over the 20 setups. \(r_T = \max(0, 1 - d_T/d_0)\), \(d\): gripper (Reach) or object (ObjectReach) distance to the goal.</span>
+      <span class="page-num mono"></span>
+    </div>
+  </section>
+
+  <section class="slide" id="s5">
+    <header class="slide-header">
+      <h2 class="title">Does a bigger world model plan better? Not beyond 1B</h2>
+      <div class="subtitle">Ray-GN with predictors of 1B, 4B and 8B parameters on the same setups (paper's task settings, \(\rho\) = 0.1 m)</div>
+    </header>
+
+    <div class="scale">
+      <div class="scale-card scale-wide">
+        <div class="scale-k">Final reward \(r_T\) <span class="scale-sub">mean ± 1 standard error</span></div>
+        <div class="scale-pair">
+<svg class="chart" viewBox="0 0 520 500" role="img" aria-label="Reach: Ray-GN final reward by model size">
+<text x="70" y="26" class="ch-title">Reach</text><text x="490" y="26" class="ch-n" text-anchor="end">80 setups</text>
+<line x1="70" x2="490" y1="440.0" y2="440.0" class="grid"/><text x="58" y="446.0" class="ax" text-anchor="end">0.6</text>
+<line x1="70" x2="490" y1="342.5" y2="342.5" class="grid"/><text x="58" y="348.5" class="ax" text-anchor="end">0.7</text>
+<line x1="70" x2="490" y1="245.0" y2="245.0" class="grid"/><text x="58" y="251.0" class="ax" text-anchor="end">0.8</text>
+<line x1="70" x2="490" y1="147.5" y2="147.5" class="grid"/><text x="58" y="153.5" class="ax" text-anchor="end">0.9</text>
+<line x1="70" x2="490" y1="50.0" y2="50.0" class="grid"/><text x="58" y="56.0" class="ax" text-anchor="end">1.0</text>
+<polyline fill="none" stroke="#176b45" stroke-width="2" points="140.0,172.9 280.0,220.4 420.0,208.0"/>
+<g class="pt"><title>1B: 0.874 ± 0.026 (n = 80)</title>
+<rect x="100.0" y="50" width="80" height="390" fill="transparent"/>
+<line x1="140.0" x2="140.0" y1="198.7" y2="147.0" stroke="#176b45" stroke-width="2"/>
+<line x1="133.0" x2="147.0" y1="198.7" y2="198.7" stroke="#176b45" stroke-width="2"/>
+<line x1="133.0" x2="147.0" y1="147.0" y2="147.0" stroke="#176b45" stroke-width="2"/>
+<circle cx="140.0" cy="172.9" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
+<text x="140.0" y="133.0" class="val" text-anchor="middle">0.87</text></g>
+<text x="140.0" y="474" class="ax-x" text-anchor="middle">1B</text>
+<g class="pt"><title>4B: 0.825 ± 0.032 (n = 80)</title>
+<rect x="240.0" y="50" width="80" height="390" fill="transparent"/>
+<line x1="280.0" x2="280.0" y1="251.4" y2="189.4" stroke="#176b45" stroke-width="2"/>
+<line x1="273.0" x2="287.0" y1="251.4" y2="251.4" stroke="#176b45" stroke-width="2"/>
+<line x1="273.0" x2="287.0" y1="189.4" y2="189.4" stroke="#176b45" stroke-width="2"/>
+<circle cx="280.0" cy="220.4" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
+<text x="280.0" y="175.4" class="val" text-anchor="middle">0.83</text></g>
+<text x="280.0" y="474" class="ax-x" text-anchor="middle">4B</text>
+<g class="pt"><title>8B: 0.838 ± 0.030 (n = 80)</title>
+<rect x="380.0" y="50" width="80" height="390" fill="transparent"/>
+<line x1="420.0" x2="420.0" y1="237.3" y2="178.6" stroke="#176b45" stroke-width="2"/>
+<line x1="413.0" x2="427.0" y1="237.3" y2="237.3" stroke="#176b45" stroke-width="2"/>
+<line x1="413.0" x2="427.0" y1="178.6" y2="178.6" stroke="#176b45" stroke-width="2"/>
+<circle cx="420.0" cy="208.0" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
+<text x="420.0" y="164.6" class="val" text-anchor="middle">0.84</text></g>
+<text x="420.0" y="474" class="ax-x" text-anchor="middle">8B</text>
+<line x1="70" x2="490" y1="440" y2="440" class="axis"/>
+</svg>
+<svg class="chart" viewBox="0 0 520 500" role="img" aria-label="ObjectReach: Ray-GN final reward by model size">
+<text x="70" y="26" class="ch-title">ObjectReach</text><text x="490" y="26" class="ch-n" text-anchor="end">40 setups</text>
+<line x1="70" x2="490" y1="440.0" y2="440.0" class="grid"/><text x="58" y="446.0" class="ax" text-anchor="end">0.6</text>
+<line x1="70" x2="490" y1="342.5" y2="342.5" class="grid"/><text x="58" y="348.5" class="ax" text-anchor="end">0.7</text>
+<line x1="70" x2="490" y1="245.0" y2="245.0" class="grid"/><text x="58" y="251.0" class="ax" text-anchor="end">0.8</text>
+<line x1="70" x2="490" y1="147.5" y2="147.5" class="grid"/><text x="58" y="153.5" class="ax" text-anchor="end">0.9</text>
+<line x1="70" x2="490" y1="50.0" y2="50.0" class="grid"/><text x="58" y="56.0" class="ax" text-anchor="end">1.0</text>
+<polyline fill="none" stroke="#176b45" stroke-width="2" points="140.0,275.7 280.0,215.4 420.0,226.8"/>
+<g class="pt"><title>1B: 0.769 ± 0.052 (n = 40)</title>
+<rect x="100.0" y="50" width="80" height="390" fill="transparent"/>
+<line x1="140.0" x2="140.0" y1="326.6" y2="224.7" stroke="#176b45" stroke-width="2"/>
+<line x1="133.0" x2="147.0" y1="326.6" y2="326.6" stroke="#176b45" stroke-width="2"/>
+<line x1="133.0" x2="147.0" y1="224.7" y2="224.7" stroke="#176b45" stroke-width="2"/>
+<circle cx="140.0" cy="275.7" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
+<text x="140.0" y="210.7" class="val" text-anchor="middle">0.77</text></g>
+<text x="140.0" y="474" class="ax-x" text-anchor="middle">1B</text>
+<g class="pt"><title>4B: 0.830 ± 0.036 (n = 40)</title>
+<rect x="240.0" y="50" width="80" height="390" fill="transparent"/>
+<line x1="280.0" x2="280.0" y1="250.4" y2="180.4" stroke="#176b45" stroke-width="2"/>
+<line x1="273.0" x2="287.0" y1="250.4" y2="250.4" stroke="#176b45" stroke-width="2"/>
+<line x1="273.0" x2="287.0" y1="180.4" y2="180.4" stroke="#176b45" stroke-width="2"/>
+<circle cx="280.0" cy="215.4" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
+<text x="280.0" y="166.4" class="val" text-anchor="middle">0.83</text></g>
+<text x="280.0" y="474" class="ax-x" text-anchor="middle">4B</text>
+<g class="pt"><title>8B: 0.819 ± 0.044 (n = 40)</title>
+<rect x="380.0" y="50" width="80" height="390" fill="transparent"/>
+<line x1="420.0" x2="420.0" y1="269.9" y2="183.7" stroke="#176b45" stroke-width="2"/>
+<line x1="413.0" x2="427.0" y1="269.9" y2="269.9" stroke="#176b45" stroke-width="2"/>
+<line x1="413.0" x2="427.0" y1="183.7" y2="183.7" stroke="#176b45" stroke-width="2"/>
+<circle cx="420.0" cy="226.8" r="8" fill="#176b45" stroke="#fff" stroke-width="2"/>
+<text x="420.0" y="169.7" class="val" text-anchor="middle">0.82</text></g>
+<text x="420.0" y="474" class="ax-x" text-anchor="middle">8B</text>
+<line x1="70" x2="490" y1="440" y2="440" class="axis"/>
+</svg>
+        </div>
+      </div>
+      <div class="scale-card">
+        <div class="scale-k">Planning time per episode <span class="scale-sub">both tasks, 120 episodes</span></div>
+<svg class="chart" viewBox="0 0 560 500" role="img" aria-label="Ray-GN planning time per episode by model size">
+
+<line x1="70.0" x2="70.0" y1="90" y2="400" class="grid"/><text x="70.0" y="430" class="ax" text-anchor="middle">0 s</text>
+<line x1="203.3" x2="203.3" y1="90" y2="400" class="grid"/><text x="203.3" y="430" class="ax" text-anchor="middle">60 s</text>
+<line x1="336.7" x2="336.7" y1="90" y2="400" class="grid"/><text x="336.7" y="430" class="ax" text-anchor="middle">120 s</text>
+<line x1="470.0" x2="470.0" y1="90" y2="400" class="grid"/><text x="470.0" y="430" class="ax" text-anchor="middle">180 s</text>
+<g class="pt"><title>1B: 46 s per episode (mean over 120 episodes)</title>
+<path d="M70,110 H167.2 Q171.2,110 171.2,114 V162 Q171.2,166 167.2,166 H70 Z" fill="#176b45"/>
+<text x="58" y="145.0" class="ax-x" text-anchor="end">1B</text>
+<text x="183.2" y="145.0" class="val">46 s</text></g>
+<g class="pt"><title>4B: 103 s per episode (mean over 120 episodes)</title>
+<path d="M70,222 H294.2 Q298.2,222 298.2,226 V274 Q298.2,278 294.2,278 H70 Z" fill="#176b45"/>
+<text x="58" y="257.0" class="ax-x" text-anchor="end">4B</text>
+<text x="310.2" y="257.0" class="val">103 s</text></g>
+<g class="pt"><title>8B: 159 s per episode (mean over 120 episodes)</title>
+<path d="M70,334 H418.9 Q422.9,334 422.9,338 V386 Q422.9,390 418.9,390 H70 Z" fill="#176b45"/>
+<text x="58" y="369.0" class="ax-x" text-anchor="end">8B</text>
+<text x="434.9" y="369.0" class="val">159 s</text></g>
+<line x1="70" x2="70" y1="90" y2="400" class="axis"/>
+</svg>
+      </div>
+    </div>
+
+    <div class="scale-so">From 1B to 8B the reward does not change significantly on either task (paired p &gt; 0.27), while planning time grows 3.5×. Model size helped from 300M to 1B on ObjectReach (slide 4), then levels off.</div>
+
+    <div class="slide-footer">
+      <span>Same 80 Reach and 40 ObjectReach setups for every size; p: paired Wilcoxon between sizes. Checkpoints: 1B and 8B at 300k training steps, 4B at 450k. Planning time: predictor rollouts for all 5 steps of an episode, one GPU.</span>
+      <span class="page-num mono"></span>
+    </div>
+  </section>
+
+  <section class="slide" id="s6">
+    <header class="slide-header">
+      <h2 class="title">Takeaways</h2>
+      <div class="subtitle">Planning with a frozen latent world model: what we learned</div>
+    </header>
+
+    <div class="tk">
+      <div class="tk-card">
+        <span class="fact-num">1</span>
+        <div class="tk-body">
+          <div class="tk-head">Search only where the model can see</div>
+          <div class="tk-txt">The predictor clips each move at 10 cm per axis, so larger moves all look the same to it. Keeping the plan inside \(\|u_k\| \le\) 0.1 m stops planners from overshooting.</div>
+        </div>
+        <div class="tk-num"><b>0.1 m</b><span>search region</span></div>
+      </div>
+      <div class="tk-card">
+        <span class="fact-num">2</span>
+        <div class="tk-body">
+          <div class="tk-head">Gauss–Newton plans with forward passes alone</div>
+          <div class="tk-txt">No backprop through the model. Ray-GN reaches 0.86–0.89 on Reach and 0.67–0.74 on ObjectReach; smoothed GN + patch weighting is best on 300M ObjectReach (0.82) at ≈ 1,900 rollouts.</div>
+        </div>
+        <div class="tk-num"><b>≈ 300</b><span>rollouts per episode (Ray-GN)</span></div>
+      </div>
+      <div class="tk-card">
+        <span class="fact-num">3</span>
+        <div class="tk-body">
+          <div class="tk-head">A bigger world model does not plan better beyond 1B</div>
+          <div class="tk-txt">From 1B to 8B, Ray-GN's reward does not change significantly on either task (p &gt; 0.27), while planning time grows from 46 s to 159 s per episode.</div>
+        </div>
+        <div class="tk-num"><b>3.5×</b><span>planning time, same reward</span></div>
+      </div>
+    </div>
+
+    <div class="tk-next"><b>Next:</b> the five-step tasks (ObstacleReach, ObjectPush), where model errors compound over the plan and the wrist camera makes the cost misleading.</div>
+
+    <div class="slide-footer">
+      <span>All results on the paper's task settings. Numbers from slides 4 and 5.</span>
+      <span class="page-num mono"></span>
+    </div>
+  </section>
+</div>
+<script src="../assets/vendor/katex/katex.min.js"></script>
+<script src="../assets/vendor/katex/auto-render.min.js"></script>
+<script src="deck.js"></script>
+</body>
+</html>
