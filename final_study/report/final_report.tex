@@ -1,0 +1,388 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{cite}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{accentblue}{HTML}{0F4D92}
+\definecolor{mutedgray}{HTML}{555555}
+
+\setlength{\textfloatsep}{5.2pt plus 1.0pt minus 1.2pt}
+\setlength{\dbltextfloatsep}{5.5pt plus 1.0pt minus 1.2pt}
+\setlength{\abovecaptionskip}{2.8pt}
+\setlength{\belowcaptionskip}{1.5pt}
+\def\IEEEbibitemsep{1pt}
+
+\begin{document}
+
+\title{Geometry, Hardware Saturation, and Faithfulness in Frozen Latent World-Model Planning:\\A Controlled 22M--8B Study on RoboJEPA}
+
+\author{\IEEEauthorblockN{Ashesh Kaji, Siddharth Nilol, Mingyuan Yan, Jetasri Gupta, and Yazan Matarweh}
+\IEEEauthorblockA{ROB-GY 6323: Optimal Control and Reinforcement Learning, New York University\\
+Final Report --- December 2026}}
+
+\maketitle
+
+\begin{abstract}
+Visual latent world models such as RoboJEPA plan actions by rolling out candidate trajectories through a frozen predictor and minimizing latent distance to a goal image. Prior evaluations relied on Cross-Entropy Method (CEM) sampling using up to $56{,}320$ rollouts per episode, leaving open whether geometric optimization is viable on frozen predictors and whether rollout reductions survive once CEM is maximally batched and uniformly compiled. Across $2{,}843$ homogeneous A100-40GB closed-loop episodes, an 8-scale ($22\text{M}$--$8\text{B}$) cross-hardware batch roofline, and a 4-scale ($300\text{M}$--$8\text{B}$) offline dynamics probe, we show that frozen-predictor planning is governed by three separable laws---step geometry, GPU batch saturation, and predictor faithfulness. First, \emph{super-unit ray extrapolation is the causal key to second-order convergence}: on matched \texttt{Reach} ($300\text{M}$, $n\!=\!20$), classical Armijo backtracking ($\alpha\!\le\!1$) and Nocedal--Wright trust-region Gauss--Newton both collapse at $0.177$ reward ($24.5\text{ cm}$), sequential step-doubling ($1\text{--}16\times$) jumps to $0.895$ ($p_{\text{Holm}}\!=\!0.015$), and parallel \texttt{Ray-GN} reaches $0.980$ ($0.59\text{ cm}$, $290$ rollouts, $85.6\%$ of accepted steps picking $\alpha\!\ge\!4$), matching $56.3\text{k}$-rollout official CEM ($0.926$) at $194\times$ fewer rollouts, $75\times$ faster steady-state planning ($12.4\text{ s}$ vs.\ $931.3\text{ s}$), $3.2\times$ less VRAM, and $45.7\times$ less measured GPU energy ($2.82\text{ kJ}$ vs.\ $128.8\text{ kJ}$). Second, \emph{wall-clock advantage over light sampling obeys a hardware saturation crossover}: fixing upstream CEM's per-batch \texttt{gc.collect()} stall and PCIe KV-cache copies makes compiled roofline \texttt{CEM-128} faster than \texttt{Ray-GN} on unsaturated $22\text{M}$--$1\text{B}$ models (trading away $16$--$24$ reward points on $4/5$ scales, except $50\text{M}$), but halving VRAM ceilings (OOM $B\!=\!512\!\to\!16$) collapse batching gain from $9.6\times$ ($22\text{M}$) to $2.9\times$ ($8\text{B}$), causing \texttt{Ray-GN} to beat \texttt{CEM-128} in both accuracy and raw steady-state wall clock at $2\text{B}$--$8\text{B}$ ($1.4\times$--$1.8\times$ faster on \texttt{Reach}; up to $1.9\times$ on $4\text{B}$ \texttt{ObjectReach}). Third, \emph{action clipping and predictor smoothing define clear faithfulness boundaries}: restricting search to the unclipped $\rho\!=\!0.10\text{ m}$ ball rescues \texttt{L-BFGS} ($+0.324$ compiled on $300\text{M}$; $+0.715$ eager on $1\text{B}$ \texttt{ObjectReach}), while offline $H\!=\!1$ probes isolate predictor-only anti-goal contraction ($50$--$95\%$ on \texttt{Reach} vs.\ $0\%$ in real ViT-G) that scale cuts $5\times$ on \texttt{ObjectReach} ($50\%\!\to\!10\%$ at $10\text{ cm}$), driving \texttt{Ray-GN+Patch} to $0.831$ ($4\text{B}$) and $0.801$ ($8\text{B}$) vs.\ $0.376$--$0.488$ for \texttt{CEM-128} ($p_{\text{Holm}}\!<\!10^{-3}$). Fourth, \emph{cost geometry must match task geometry}: patch weighting degrades whole-arm \texttt{Reach} ($22\text{M}$--$2\text{B}$ vs.\ $\rho\!=\!0.30$) yet unlocks small-object \texttt{ObjectReach}, while non-convex multi-step $H\!=\!5$ \texttt{ObstacleReach} at $1\text{B}$--$8\text{B}$ favors Gaussian-smoothed GN ($0.664$ at $1\text{B}$) and sampling ($0.444$--$0.503$) over local \texttt{Ray-GN} ($0.262$--$0.408$).
+\end{abstract}
+
+\section{Introduction}
+Learned visual world models plan actions inside a neural representation of scene dynamics rather than in pixel space~\cite{zholus2026robojepa,zhou2024dinowm,assran2025vjepa2}. At each control step, a frozen vision encoder $\mathcal{E}$ maps current and goal camera frames to latent tokens, a frozen action-conditioned predictor $\mathcal{P}$ rolls out candidate end-effector displacements, and a model-predictive control (MPC) optimizer selects the trajectory minimizing latent distance to the goal. RoboJEPA~\cite{zholus2026robojepa} shows strong zero-shot manipulation across RoboCasa~\cite{nasiriany2024robocasa} kitchens, but relies on Cross-Entropy Method (CEM) sampling requiring up to $56{,}320$ rollouts per 5-step episode.
+
+This project investigates three concrete questions on \emph{strictly frozen} RoboJEPA predictors across eight parameter scales ($22\text{M}$, $50\text{M}$, $100\text{M}$, $300\text{M}$, $1\text{B}$, $2\text{B}$, $4\text{B}$, and $8\text{B}$) and four manipulation tasks spanning single-step ($H\!=\!1$: \texttt{Reach}, \texttt{ObjectReach}) and five-step horizons ($H\!=\!5$: \texttt{ObstacleReach}, \texttt{ObjectPush}):
+\begin{enumerate}
+  \item \textbf{Optimizer geometry:} Why do classical Gauss--Newton line-search, trust-region, and autodiff shooting planners fail on frozen predictors, and what minimal test-time change fixes them?
+  \item \textbf{Fair systems efficiency:} Once CEM is maximally batched at its GPU roofline and every planner is compiled identically with \texttt{torch.compile}, when do rollout reductions actually yield faster wall clock, lower peak VRAM, and lower energy?
+  \item \textbf{Scale and world-model faithfulness:} What failure modes disappear when scaling $\mathcal{P}$ across a nominal $364\times$ range ($22\text{M}\!\to\!8\text{B}$; $294\times$ in actual parameters, $25.5\text{M}\!\to\!7.50\text{B}$), and which geometric biases persist even at $8\text{B}$?
+\end{enumerate}
+
+To separate optimizer geometry, GPU batching, and predictor dynamics cleanly, we profile single-call predictor latency across $B\!\in\![1,1024]$ on both Quadro RTX~8000 and NVIDIA A100-40GB, eliminate upstream CEM's CPU/GC bottleneck and compile all planners uniformly, benchmark classical Armijo backtracking and Nocedal--Wright trust-region Gauss--Newton alongside a 3D global grid oracle, probe offline $H\!=\!1$ anti-goal contraction across $300\text{M}$--$8\text{B}$ ($n\!=\!20$), and enforce strict 1-to-1 setup pairing across $n\!=\!20$ stratified setups per task. Together, these controls replace folklore about gradient-based planning on world models with exact geometric and hardware-regime laws.
+
+\section{AI and Society}
+Shrinking visual world-model planning from $56{,}320$ rollouts ($931\text{ s}$, $18.4\text{ GB}$ VRAM, $128.8\text{ kJ}$/episode) to $\sim\!290$ forward passes ($12.4\text{ s}$, $5.7\text{ GB}$, $2.82\text{ kJ}$/episode at $300\text{M}$) without retraining lowers the hardware threshold from datacenter GPUs toward onboard edge accelerators. Running planning locally rather than streaming continuous home, clinic, or workshop video to centralized cloud servers preserves bystander privacy, reduces inference energy, and broadens access to general-purpose robotic manipulation for smaller academic labs, rehabilitation centers, and decentralized community deployments.
+
+Decentralized edge deployment also concentrates safety responsibility inside the local control loop. Our own probes expose concrete failure modes of frozen predictors: clipped actions beyond $\pm 10\text{ cm}$/axis create zero-gradient blind regions, wrist-camera smoothing drops predicted cost even when moving away from the goal, and sharper large models can misrank multi-step detours around obstacles. Responsible local deployment therefore requires runtime safeguards coupled directly to the optimizer: projecting actions onto the predictor's verified identifiable domain ($\rho\!=\!0.10\text{ m}$), monitoring realized-versus-predicted latent progress after each executed move, pairing latent MPC with deterministic kinematic/force collision shields, and halting automatically when observed camera embeddings diverge from predicted trajectories.
+
+\section{Related Work and Course Connections}
+\textbf{Latent world-model MPC.} Visual MPC plans inside compact latent spaces rather than reconstructing pixels. TD-MPC2~\cite{hansen2024tdmpc2} combines learned value critics with sampling, whereas DINO-WM~\cite{zhou2024dinowm}, V-JEPA~2~\cite{assran2025vjepa2}, and RoboJEPA~\cite{zholus2026robojepa} plan zero-shot via CEM over frozen self-supervised encoders and action-conditioned predictors. To improve planning efficiency, LEAP~\cite{pham2026leap} refines proposals with L-BFGS, Wang et al.~\cite{wang2026straightening} introduce \emph{temporal straightening} to reduce latent trajectory curvature during training, and Gonz\'alez Laiz and Schneider~\cite{laiz2026limits} analyze world-model \emph{faithfulness}, showing that reward alone does not guarantee physically calibrated dynamics. Our study isolates what can be achieved purely at test time on frozen predictors, separating optimizer failure (curvature shrinkage, clipping blind shelves) from intrinsic predictor bias (anti-goal smoothing and $H\!=\!5$ non-convexity).
+
+\textbf{Connections to ROB-GY 6323.} Our experimental matrix directly tests core Optimal Control and Reinforcement Learning principles from class: receding-horizon MPC; zero-order stochastic optimization (CEM~\cite{rubinstein2004cem}) and exhaustive grid search versus first-order quasi-Newton shooting (L-BFGS) and second-order Gauss--Newton~\cite{nocedal2006numerical}; classical Armijo backtracking and trust-region globalization (Nocedal \& Wright Algorithm~4.1~\cite{nocedal2006numerical}) versus super-unit ray extrapolation; constrained projection onto identifiable action domains; and compounding model bias across multi-step ($H\!=\!5$) rollouts.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/fig1_arch_and_causal_gn.pdf}
+  \caption{\textbf{Frozen RoboJEPA pipeline and causal ablation of super-unit ray extrapolation.} \textbf{(a)}~Frozen ViT-G $\mathcal{E}$ encodes Side (View~0), Wrist (View~1), and Goal frames into tokens $z_0, z_{\text{goal}}$; $O(1)$ KV-compiled predictor $\mathcal{P}$ ($22\text{M}\!\to\!8\text{B}$) predicts $F(U)$ for moves $U$ inside the $\pm 10\text{ cm}$ identifiable action set, scored by task-aware $\ell_1$ distance. \textbf{(b)}~Matched \texttt{Reach} ($300\text{M}$, $n\!=\!20$, compiled A100 \texttt{fp16}, 95\% bootstrap CIs): classical Armijo backtracking ($\alpha\!\le\!1$) and Nocedal--Wright trust-region GN both stall at $0.177$ ($24.5\text{ cm}$); allowing sequential super-unit steps ($1\text{--}16\times$) jumps $+0.718$ to $0.895$; parallel \texttt{Ray-GN} ranks first overall at $0.980$ ($0.59\text{ cm}$, $290$ rollouts, $5.7\text{ GB}$ VRAM) with $85.6\%$ of accepted steps selecting $\alpha\!\ge\!4$.}
+  \label{fig:arch_causal}
+\end{figure*}
+
+\section{Methodology}
+\subsection{Problem Formulation and Action Clipping}
+RoboJEPA couples a frozen ViT-G visual encoder $\mathcal{E}$ with a frozen action-conditioned Transformer predictor $\mathcal{P}$ (Fig.~\ref{fig:arch_causal}a). Given current two-view observations $o_t$ (fixed side camera View~0, wrist camera View~1) and goal image $o_{\text{goal}}$, we encode $z_0\!=\!\mathcal{E}(o_t)$ and $z_{\text{goal}}\!=\!\mathcal{E}(o_{\text{goal}})$. For an $H$-step sequence of 3D end-effector translations $U\!=\!(u_0,\dots,u_{H-1})\!\in\!\mathcal{C}^H$ inside the per-step action ball $\mathcal{C}\!=\!\{u\!\in\!\mathbb{R}^3:\|u\|_2\!\le\!\rho\}$ (or box $[-\rho,\rho]^3$ for the 3D grid search), the predictor outputs terminal latent tokens $F(U)\!=\!z_H$. CEM, the 3D grid oracle, and our IRLS Gauss--Newton variants minimize the weighted $\ell_1$ latent objective:
+\begin{equation}
+  \min_{U \in \mathcal{C}^H} J(U) = \sum_{v \in \{0,1\}} \frac{w_v}{D_v} \sum_{p} \omega_{v,p} \left\| F_{v,p}(U) - z_{\text{goal},v,p} \right\|_1,
+  \label{eq:mpc}
+\end{equation}
+where $w_v$ are view weights (default dual $w\!=\!(0.5,0.5)$), $D_v\!=\!15\!\times\!20\!\times\!1664$ is the flattened token dimension per view ($C\!=\!1664$ channels per patch $p$), and \texttt{L-BFGS}, \texttt{Plain GN}, and \texttt{Smooth-GN} minimize the analogous squared $\ell_2$ residual. By default $\omega_{v,p}\!=\!1$, whereas change-weighted patch focus (\texttt{+Patch}) sets $\omega_{v,p}\!\propto\!(\tfrac{1}{C}\|z_{\text{goal},v,p}\!-\!z_{0,v,p}\|_1)^4$ normalized to unit mean per view, concentrating Eq.~\eqref{eq:mpc} on moving arm/object patches rather than static kitchen background. Tasks span $H\!=\!1$ (3D, 5 closed-loop steps: \texttt{Reach}, \texttt{ObjectReach}) and $H\!=\!5$ (15D, 18 steps: \texttt{ObstacleReach}, \texttt{ObjectPush}).
+
+\textbf{Identifiable action ball ($\rho\!=\!0.10\text{ m}$).} On \texttt{Reach} and \texttt{ObjectReach}, RoboJEPA executes each move $u_0$ as $k\!=\!2$ sub-steps clipped per axis at $s\!=\!5\text{ cm}$ before entering $\mathcal{P}$: $\phi(u_0)_i\!=\!\mathrm{clip}(u_{0,i}/(ks), -1, 1)$ with $ks\!=\!10\text{ cm}$. Beyond $\pm 10\text{ cm}$ along any axis, $\mathcal{P}$ outputs identical predictions ($\partial J/\partial u_{0,i}\!=\!0$) while the robot executes the full unclipped displacement. Restricting $\mathcal{C}$ from the official $\rho\!=\!0.30\text{ m}$ ball to $\rho\!=\!0.10\text{ m}$ keeps every planner inside the identifiable region at zero compute cost.
+
+\subsection{Ray-Extrapolated Gauss--Newton and Classical Baselines}
+To test \emph{why} second-order planning fails on frozen world models, we implement four controlled IRLS-$\ell_1$ Gauss--Newton variants of Eq.~\eqref{eq:mpc} sharing the identical central finite-difference Jacobian $J_k\!\approx\!\partial F/\partial U$ ($\delta\!=\!2\text{ cm}$ on $H\!=\!1$, $3\text{ cm}$ forward on $H\!=\!5$, initialized at $U_0\!=\!0$ inside the calibrated basin) and solving the damped normal-equation subproblem:
+\begin{equation}
+  d_k = \arg\!\min_{U_k+d \in \mathcal{C}^H} \tfrac{1}{2}\|W_k^{1/2}(J_k d + r_k)\|_2^2 + \tfrac{\lambda_k}{2}\|d\|_2^2,
+  \label{eq:gn}
+\end{equation}
+where $r_k\!=\!F(U_k)\!-\!z_{\text{goal}}$, $\lambda_k\!>\!0$ is the Levenberg--Marquardt damping parameter, and diagonal $W_k$ implements iteratively reweighted $\ell_1$ minimization:
+\begin{itemize}
+  \item \textbf{\texttt{GN+Armijo} ($\alpha\!\le\!1$):} Standard backtracking line search along $d_k$ from Eq.~\eqref{eq:gn} testing $\alpha\!\in\!\{1, 0.5, 0.25, 0.125\}$ under Armijo sufficient decrease.
+  \item \textbf{\texttt{GN+TR} (Nocedal \& Wright Alg.~4.1):} Adaptive trust-region ball $\Delta_k$ updated via the actual-to-predicted reduction ratio $\rho_{\text{tr}}\!=\!(J(U_k)\!-\!J(U_k\!+\!d_k))/q_k(d_k)$, where $q_k(d_k)\!=\!m_k(0)\!-\!m_k(d_k)$ is the quadratic model reduction.
+  \item \textbf{\texttt{GN+SeqLS} ($1\text{--}16\times$):} Sequential step-doubling along $d_k$ up to $16\times$ until cost stops decreasing, isolating super-unit step length from parallel batching.
+  \item \textbf{\texttt{Ray-GN} (ours):} Evaluates six projected distances $\Pi_{\mathcal{C}}(U_k\!+\!\alpha d_k)$ for $\alpha\!\in\!\{0.25, 1, 2, 4, 8, 16\}$ in \emph{one} parallel batched forward pass (batch $B\!=\!6$--$7$, zero backprop), accepts the lowest-$J$ point, and repeats for $4$--$6$ iterations.
+\end{itemize}
+As an unconstrained second-order reference, \textbf{\texttt{Plain GN} ($1\times$)} runs a separate $\ell_2$ Levenberg--Marquardt baseline ($\delta\!=\!1\text{ cm}$, 10 iterations, warm-started from $x_0$, evaluating a 5-value $\lambda\!\in\![10^{-6},1]$ damping sweep per iteration, $499$ rollouts).
+
+We compare against six complementary baselines on identical setups: \textbf{\texttt{CEM-128}} ($640$ rollouts/ep on $H\!=\!1$, $2{,}304$ on $H\!=\!5$), \textbf{\texttt{CEM-Heavy}} ($8{,}704$ r), \textbf{\texttt{CEM-3}} ($15{,}360$ r), \textbf{\texttt{CEM-Official}} ($56{,}320$ r), multi-start autodiff \textbf{\texttt{L-BFGS}} ($K\!=\!32$, $\sim\!5{,}900$ eq.\ fwd), Gaussian-smoothed $\ell_2$ GN \textbf{\texttt{Smooth-GN}} / \textbf{\texttt{Smooth+Patch}} ($M\!=\!32$, $\sigma_0\!=\!0.20\text{ m}$, $1{,}855$ r on $H\!=\!1$, $6{,}678$ r on $H\!=\!5$), and an exhaustive \textbf{\texttt{3D Grid Oracle}} ($375$ r/step, $1.25\text{ cm}$ zoomed resolution over $[-0.10,0.10]^3$) measuring the frozen predictor's optimization ceiling. On $H\!=\!5$, we additionally evaluate View-0-only scoring ($w\!=\!(1,0)$) and hybrid \texttt{CEM$\to$GN (V0)}.
+
+\subsection{Uniform Compilation and Roofline-Clean Systems Stack}
+Fair wall-clock evaluation required resolving four upstream bottlenecks in RoboJEPA's inference stack:
+\begin{enumerate}
+  \item \textbf{Unblocking \texttt{torch.compile}:} Upstream \texttt{WorldModel.step} and \texttt{batched\_forward} carry \texttt{@torch.compiler.disable} and leave training-only \texttt{use\_activation\_checkpointing=True} active, producing zero compile speedup until unwrapped and disabled.
+  \item \textbf{$O(L)\!\to\!O(1)$ depth-invariant KV compilation:} In \texttt{RoPEAttention.forward}, reading scalar \texttt{cache.key\_start[self.layer\_id]} after a KV-cache graph break forces TorchDynamo to guard on \texttt{layer\_id} and compile $L$ separate Inductor graphs per context length ($636.9\text{ s}$ on $300\text{M}$, and $922.5\text{ s}$ for $1\text{B}$ $B\!=\!1$ alone). Storing the offset in a 0-D GPU tensor \texttt{cache.\_t\_off\_buf} with \texttt{specialize\_int=False} makes compilation $O(1)$ in depth: $63.9\text{ s}$ ($300\text{M}$, $10.0\times$ faster), $128.8\text{ s}$ ($1\text{B}$, $>7.2\times$), $121.6\text{ s}$ ($2\text{B}$), $125.7\text{ s}$ ($4\text{B}$), and $137.0\text{ s}$ ($8\text{B}$), with zero recompiles across closed-loop steps and compiled-vs-eager parity mean abs.\ diff $\le\!1.6\!\times\!10^{-3}$ ($\le\!1.4\!\times\!10^{-3}$ single-step, rel.\ $\ell_2\!\le\!2.7\!\times\!10^{-3}$) across all 8 scales.
+  \item \textbf{Autodiff static compile and 4B/8B \texttt{fp16} weight casting:} Under \texttt{dynamic=True}, PyTorch~2.7.1 AOTAutograd backward triggers a symbolic-shape \texttt{ZeroDivisionError} (\texttt{1 // s0}); autodiff planners therefore compile with \texttt{dynamic=False}. For $4\text{B}$ ($15\text{ GB}$ \texttt{fp32}) and $8\text{B}$ ($30\text{ GB}$ \texttt{fp32}), casting linear/conv weights to \texttt{fp16} on CPU before GPU transfer keeps norms in \texttt{fp32} and fits closed-loop planning cleanly on a single A100-40GB ($18.6\text{ GB}$ at $4\text{B}$, $26.7\text{ GB}$ at $8\text{B}$).
+  \item \textbf{Roofline-clean CEM (\texttt{cem\_roofline}):} Upstream \texttt{mpc\_utils.cem} suffers from CPU-side KV-cache repetition, repeated PCIe transfers, a hardcoded \texttt{batch=100} chunk cap, and a stop-the-world \texttt{gc.collect()} inside every candidate batch (mean A100 SM utilization $36.9\%$ across the 4-stage ablation logs vs.\ $75.1\%$ mean / $100\%$ p95 SM utilization across 222 roofline-clean production logs). Repeating the $B\!=\!1$ KV cache directly in GPU HBM2e and removing per-batch \texttt{gc.collect()} matches closed-loop rewards within $\le\!0.004$ while speeding up compiled $B^*$ CEM by $1.75\times$--$2.47\times$ on top of optimal batching.
+\end{enumerate}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/fig2_effai_saturation_waterfall.pdf}
+  \caption{\textbf{Cross-hardware batch saturation, closed-loop CEM systems waterfall, and VRAM footprint.} \textbf{(a)}~Compiled $H\!=\!1$ latency per candidate across $B\!\in\![1,1024]$ on A100-40GB (\texttt{fp16} $O(1)$, solid, $22\text{M}$--$8\text{B}$) and Quadro RTX~8000 (dashed, $300\text{M}$/$1\text{B}$). Every scale doubling from $1\text{B}\!\to\!8\text{B}$ halves the 40~GB OOM wall (red~$\times$: $128\!\to\!64\!\to\!32\!\to\!16$) and saturation knee (white rings). \textbf{(b)}~4-stage closed-loop CEM ablation ($n\!=\!10$, A100, total episode plan time including compile): naive \texttt{torch.compile} at upstream $B\!=\!16$ regresses $1.14\times$--$4.65\times$ slower than eager due to per-batch \texttt{gc.collect()} over Dynamo metadata; optimal $B^*$ plus \texttt{cem\_roofline} fixes it ($5.6\times$--$6.9\times$ faster than naive compile and $1.2\times$--$4.1\times$ faster than eager at $22\text{M}$, $1.5\times$--$2.4\times$ at $300\text{M}$, rewards matching within $\le\!0.004$). \textbf{(c)}~Closed-loop peak VRAM across all 8 scales: \texttt{Ray-GN} uses $2.2\times$--$3.2\times$ less VRAM than \texttt{CEM-128} at $22\text{M}$--$1\text{B}$ (and up to $14.7\times$ less than \texttt{CEM-Heavy} at $22\text{M}$), until the 40~GB ceiling forces CEM down to $B\!=\!8$ ($4\text{B}$) and $B\!=\!4$ ($8\text{B}$).}
+  \label{fig:effai_waterfall}
+\end{figure*}
+
+\section{Experiments and Results}
+All closed-loop experiments ran on homogeneous NVIDIA A100-SXM4-40GB GPUs (\texttt{fp16}, uniformly compiled except where noted for $1\text{B}$ \texttt{L-BFGS}, with \texttt{cem\_roofline=1} and 1~Hz \texttt{nvidia-smi} power/VRAM telemetry) across canonical stratified $n\!=\!20$ setups per task in RoboCasa kitchens~\cite{zholus2026robojepa}. We report mean (and median) final reward $r_T\!=\!\max(0, 1\!-\!d_T/d_0)$, normalized cumulative reward (NCR), terminal error $d_T$ (cm), equivalent forward passes ($\text{fwd}\!+\!2\!\times\!\text{bwd}$), steady-state planning time (excluding first-episode cold compile), peak VRAM, measured energy/episode, and two-sided paired Wilcoxon tests with Holm--Bonferroni correction.
+
+\subsection{Single-Call Batch Saturation and Closed-Loop Systems Profiling}
+Fig.~\ref{fig:effai_waterfall}a and Table~\ref{tab:wave0} answer our primary systems question on batching and fair compilation. On small predictors ($22\text{M}$--$1\text{B}$), batching amortizes kernel-launch overhead strongly: moving from $B\!=\!1$ to optimal $B^*$ cuts per-candidate $H\!=\!1$ latency by $8.4\times$--$10.4\times$ on A100-40GB ($53.4\!\to\!5.55\text{ ms}$ on $22\text{M}$; $151.2\!\to\!17.35\text{ ms}$ on $300\text{M}$; $256.5\!\to\!30.55\text{ ms}$ on $1\text{B}$). Across hardware, A100 outperforms Quadro RTX~8000 by $1.08\times$ ($22\text{M}$) to $2.50\times$ ($1\text{B}$) in compiled single-step per-sample latency ($1.09\times$--$2.45\times$ on $H\!=\!1$), while RTX~8000 saturates earlier ($B^*\!=\!8$--$16$).
+
+However, as predictor size scales from $1\text{B}\!\to\!8\text{B}$ on 40~GB hardware, the OOM ceiling halves at every doubling ($B\!=\!128\!\to\!64\!\to\!32\!\to\!16$) and compute saturates at tiny batches: on $H\!=\!1$ per-candidate latency, $2\text{B}$ reaches $92.6\%$ of peak throughput by $B\!=\!8$, $4\text{B}$ reaches $97.7\%$ by $B\!=\!8$ ($20.2\text{ GB}$, only $2.4\%$ slower than $B\!=\!16$ at $30.7\text{ GB}$), and $8\text{B}$ reaches $94.9\%$ by $B\!=\!4$ ($155.9\text{ ms/cand}$, $26.6\text{ GB}$ vs.\ $148.0\text{ ms/cand}$ at $B\!=\!8$, $35.3\text{ GB}$, OOM at $B\!=\!16$). Total batching gain ($B\!=\!1/B^*$) therefore collapses from $9.6\times$ ($22\text{M}$) down to $3.7\times$ ($4\text{B}$) and $2.9\times$ ($8\text{B}$).
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \caption{\textbf{Single-Call Predictor Roofline on A100-40GB (\texttt{fp16}, $O(1)$ Compiled, $22\text{M}$--$8\text{B}$).} Every doubling from $1\text{B}\!\to\!8\text{B}$ halves the OOM wall and collapses batching gain ($B\!=\!1 / B^*$). VRAM in decimal GB (\texttt{max\_memory\_allocated / 1e9}).}
+  \label{tab:wave0}
+  \setlength{\tabcolsep}{3.2pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{@{}lrrrrrrr@{}}
+    \toprule
+    Scale & Compile & $H\!=\!1$ $B\!=\!1$ & $B^*$ & $H\!=\!1$ $B^*$ & VRAM@$B^*$ & OOM & Gain \\
+    & (s) & (ms) & & (ms/cand) & (GB) & $B$ & ($B_1/B^*$) \\
+    \midrule
+    22M  & 77.5  & 53.4  & 256 & 5.55  & 23.5 & 512 & $9.6\times$ \\
+    50M  & 59.8  & 72.9  & 256 & 7.03  & 37.6 & 512 & $10.4\times$ \\
+    100M & 60.9  & 92.6  & 128 & 9.39  & 30.4 & 256 & $9.9\times$ \\
+    300M & 63.9  & 151.2 & 64  & 17.35 & 34.2 & 128 & $8.7\times$ \\
+    1B   & 128.8 & 256.5 & 32  & 30.55 & 18.6 & 128 & $8.4\times$ \\
+    2B   & 121.6 & 255.1 & 32  & 47.33 & 35.3 & 64  & $5.4\times$ \\
+    4B   & 125.7 & 311.1 & 16  & 83.48 & 30.7 & 32  & $3.7\times$ \\
+    8B   & 137.0 & 434.9 & 8   & 147.97 & 35.3 & 16  & $2.9\times$ \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\textbf{4-stage closed-loop CEM ablation ($280$ episodes, Fig.~\ref{fig:effai_waterfall}b).} Simply enabling \texttt{torch.compile} on upstream \texttt{mpc\_utils.cem} ($B\!=\!16$) makes closed-loop planning \emph{slower} than eager across every cell tested (10-episode total means including cold compile): $22\text{M}$ \texttt{CEM-128} degrades $4.65\times$ ($16.2\!\to\!75.2\text{ s}$), $22\text{M}$ \texttt{CEM-Heavy} degrades $1.69\times$ ($209.3\!\to\!353.8\text{ s}$), $300\text{M}$ \texttt{CEM-128} degrades $1.41\times$ ($29.4\!\to\!41.3\text{ s}$), and $300\text{M}$ \texttt{CEM-Heavy} degrades $1.14\times$ ($390.0\!\to\!442.7\text{ s}$), because Dynamo/Inductor caches enlarge Python's GC graph scanned by per-batch \texttt{gc.collect()}. Raising batch size to $B^*$ plus applying \texttt{cem\_roofline} eliminates the regression completely, reaching $13.4\text{ s}$ ($22\text{M}$ \texttt{CEM-128}), $51.0\text{ s}$ ($22\text{M}$ \texttt{CEM-Heavy}), $20.2\text{ s}$ ($300\text{M}$ \texttt{CEM-128}), and $162.9\text{ s}$ ($300\text{M}$ \texttt{CEM-Heavy}) with matching rewards ($\le\!0.004$ diff across all cells; $0.716$ vs.\ $0.716$ and $0.845$ vs.\ $0.845$ at $300\text{M}$).
+
+\textbf{Autodiff compile limit at $1\text{B}$.} While static-shape compiled \texttt{L-BFGS} completes cleanly on $300\text{M}$ ($19.3$--$20.8\text{ GB}$ VRAM), compiling the 40-layer $1\text{B}$ backward graph at context length $2$ exceeds $20\text{ min}$ of CPU-side Inductor compilation. We therefore report $1\text{B}$ \texttt{ObjectReach} \texttt{L-BFGS} in eager \texttt{fp16} (\texttt{c=0}, $14.95\text{ GB}$ closed-loop peak VRAM) and note this backward-compile wall as a practical deployment constraint for autodiff planners.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig3_h1_wrist_contraction.pdf}
+  \caption{\textbf{Offline $H\!=\!1$ anti-goal contraction and direct clip-wall probe across $300\text{M}$--$8\text{B}$ ($n\!=\!20$ stratified).} \textbf{(a)}~Fraction of away-from-goal moves whose predicted cost $J_{\text{pred}}$ drops (solid: \texttt{Reach}; dashed: \texttt{ObjectReach}) vs.\ simulator-realized ViT-G ground truth (dotted: $0$--$10\%$, with $0\%$ at $10$--$30\text{ cm}$ and $5$--$10\%$ at $2$--$5\text{ cm}$). Predictor smoothing bias is a rollout artifact; scaling $300\text{M}\!\to\!8\text{B}$ cuts $10\text{ cm}$ contraction from $95\%\!\to\!50\%$ on \texttt{Reach} and $5\times$ ($50\%\!\to\!10\%$) on \texttt{ObjectReach}. \textbf{(b)}~Mean $\Delta J_{\text{toward}}$ vs.\ move size on \texttt{Reach}: all four scales ($300\text{M}$--$8\text{B}$) bend past $10\text{ cm}$ and flatline near $-0.060$ at $20$--$30\text{ cm}$ while real ViT-G distance continues dropping steeply.}
+  \label{fig:h1_probe}
+\end{figure*}
+
+\subsection{Offline $H\!=\!1$ Anti-Goal Contraction and Clip-Wall Probes ($300\text{M}$--$8\text{B}$)}
+To test whether predictor smoothing bias also affects $H\!=\!1$ planning, we probe $n\!=\!20$ matched stratified setups on \texttt{Reach} and \texttt{ObjectReach} across radii $2$--$30\text{ cm}$ in four directions (toward goal, away, orthogonal, foreign goal), comparing predicted $\Delta J_{\text{pred}}$ against ground-truth simulator-realized $\Delta J_{\text{real}}$ encoded by the same frozen ViT-G (Fig.~\ref{fig:h1_probe}).
+
+Three mechanisms emerge directly from the probes:
+\begin{enumerate}
+  \item \textbf{Yes, away moves drop $J_{\text{pred}}$ at $H\!=\!1$, driven by predictor smoothing:} On $300\text{M}$ and $1\text{B}$ \texttt{Reach} ($10$--$30\text{ cm}$), $85$--$95\%$ ($300\text{M}$) and $75$--$85\%$ ($1\text{B}$) of moves \emph{away} from the goal lower $J_{\text{pred}}$ ($\ge\!11\times$ stronger in magnitude in wrist View~1 than side View~0, where View~0 is near zero or positive at $10$--$20\text{ cm}$). Yet simulator-realized $\Delta J_{\text{real}}$ drops on $0\%$ of setups at $10$--$30\text{ cm}$ ($0$--$5\%$ on \texttt{Reach} and $5$--$10\%$ on \texttt{ObjectReach} at $2$--$5\text{ cm}$), showing that anti-goal contraction is a predictor rollout bias rather than a ViT-G encoder failure.
+  \item \textbf{Scale cuts planning-radius contraction sharply:} Moving $300\text{M}\!\to\!1\text{B}\!\to\!4\text{B}\!\to\!8\text{B}$ monotonically lowers $10\text{ cm}$ away contraction from $95\%\!\to\!85\%\!\to\!60\%\!\to\!50\%$ on \texttt{Reach} and $5\times$ ($50\%\!\to\!30\%\!\to\!25\%\!\to\!10\%$) on \texttt{ObjectReach}, lifting \texttt{ObjectReach} directional ranking (\texttt{toward} beats \texttt{away}) to $95\%$ ($2$--$5\text{ cm}$) and $100\%$ ($20/20$, $10$--$30\text{ cm}$) at $4\text{B}$--$8\text{B}$. Even at $8\text{B}$, however, micro-steps ($2$--$5\text{ cm}$) retain $95$--$100\%$ away contraction on \texttt{Reach}.
+  \item \textbf{Direct clip-wall signature (Fig.~\ref{fig:h1_probe}b):} On \texttt{Reach}, across all four scales, predicted $\Delta J_{\text{toward}}$ bends past $10\text{ cm}$ ($-0.046\!\to\!-0.056$ at $15\text{ cm}$) and flattens near $-0.060$ at $20$--$30\text{ cm}$ (reflecting per-axis $\ell_\infty$ clipping), while ground-truth $\Delta J_{\text{real}}$ keeps falling steeply from $-0.019$ ($10\text{ cm}$) to $-0.162$ ($30\text{ cm}$).
+\end{enumerate}
+
+\subsection{Causal Step-Size Control and 8-Scale \texttt{Reach} Crossover}
+\textbf{Classical GN baselines collapse on $300\text{M}$ \texttt{Reach} ($n\!=\!20$, Fig.~\ref{fig:arch_causal}b, Table~\ref{tab:reach300}).} Standard \texttt{GN+Armijo} ($\alpha\!\le\!1$) and Nocedal--Wright \texttt{GN+TR} both accept local steps yet stall at $r_T\!=\!0.177$ ($24.5\text{ cm}$ error). Because latent curvature shrinks the linearized Gauss--Newton step to millimeters, any classical step-size controller bounded by $\alpha\!\le\!1$ cannot cross a $20$--$30\text{ cm}$ reaching gap in five control steps. Simply unlocking super-unit step lengths sequentially (\texttt{GN+SeqLS}, $1\text{--}16\times$) jumps $+0.718$ to $0.895$ ($3.01\text{ cm}$, $19/0/1$ wins/losses/ties, $p_{\text{Holm}}\!=\!0.015$). Evaluating six ray lengths in parallel (\texttt{Ray-GN}, $\rho\!=\!0.30$) ranks first across all 18 evaluated planners (15 shown in Table~\ref{tab:reach300}) at $\mathbf{0.980}$ ($0.59\text{ cm}$, $290$ rollouts, $12.4\text{ s}$ steady-state, $5.7\text{ GB}$ VRAM, $2.82\text{ kJ}$/ep), beating \texttt{GN+Armijo}/\texttt{GN+TR} ($20/0/0$, $p_{\text{Holm}}\!=\!2.9\!\times\!10^{-4}$), \texttt{Plain GN} ($0.641$, $p_{\text{Holm}}\!=\!5.1\!\times\!10^{-4}$), \texttt{CEM-128} ($0.738$, $p_{\text{Holm}}\!=\!0.0023$), and compiled \texttt{L-BFGS} ($\rho\!=\!0.10$: $0.878$, $p_{\text{Holm}}\!=\!0.023$), while matching $56.3\text{k}$-rollout \texttt{CEM-Official} ($0.926$, $p_{\text{raw}}\!=\!0.452$) at $194\times$ fewer rollouts, $75\times$ less steady-state time, $3.2\times$ less VRAM, and $45.7\times$ less energy. On $85.6\%$ of accepted \texttt{Ray-GN} steps, the winning multiplier is $\alpha\!\ge\!4$ (median $8\times$).
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \caption{\textbf{Matched \texttt{Reach} $300\text{M}$ Benchmark ($n\!=\!20$, Compiled A100 \texttt{fp16}).} $t_{\text{st}}$ excludes first-episode compile; $E$ is total-episode planning energy (including compile) via exact-window 1~Hz \texttt{nvidia-smi} integration, except $^*$ rows using active-phase power ($276.9\text{ W}$)~$\times$~total plan time.}
+  \label{tab:reach300}
+  \setlength{\tabcolsep}{2.8pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{@{}lcrrrrrrr@{}}
+    \toprule
+    Planner & $\rho$ & Final (med) & NCR & $d_T$ & Eq.\ Fwd & $t_{\text{st}}$ & VRAM & $E$ \\
+    & (m) & & & (cm) & & (s) & (GB) & (kJ) \\
+    \midrule
+    \textbf{Ray-GN (ours)} & 0.30 & \textbf{0.980} (0.983) & 0.813 & \textbf{0.59} & 290 & 12.4 & 5.7 & 2.82 \\
+    CEM-3 & 0.30 & 0.948 (0.982) & \textbf{0.849} & 1.52 & 15,360 & 256.1 & 18.4 & 72.3$^*$ \\
+    3D Grid Oracle$^\S$ & 0.10 & 0.939 (0.971) & 0.798 & 1.81 & 1,875 & 31.6 & 18.6 & 5.79 \\
+    CEM (official) & 0.30 & 0.926 (0.981) & 0.836 & 2.21 & 56,320 & 931.3 & 18.4 & 128.8 \\
+    Smooth-GN & 0.30 & 0.910 (0.974) & 0.777 & 2.57 & 1,855 & 36.9 & 18.4 & 6.33 \\
+    Ray-GN+Patch & 0.10 & 0.905 (0.953) & 0.642 & 2.87 & 306 & 12.7 & 6.2 & 3.06 \\
+    GN+SeqLS & 0.30 & 0.895 (0.973) & 0.686 & 3.01 & \textbf{196} & 20.3 & \textbf{5.4} & 1.25 \\
+    L-BFGS ($K\!=\!32$) & 0.10 & 0.878 (0.942) & 0.680 & 3.66 & 5,877 & 58.0 & 19.3 & 22.8$^*$ \\
+    CEM-Heavy & 0.30 & 0.877 (0.980) & 0.793 & 3.80 & 8,704 & 143.9 & 18.4 & 41.2$^*$ \\
+    L-BFGS ($K\!=\!32$) & 0.30 & 0.745 (0.878) & 0.664 & 7.64 & 5,886 & 57.2 & 19.3 & 23.9$^*$ \\
+    CEM-128 & 0.30 & 0.738 (0.946) & 0.662 & 7.53 & 640 & \textbf{10.8} & 18.4 & \textbf{0.86} \\
+    Smooth+Patch & 0.30 & 0.703 (0.773) & 0.620 & 9.00 & 1,855 & 36.6 & 18.4 & 6.16 \\
+    Plain GN ($1\times$) & 0.30 & 0.641 (0.659) & 0.428 & 10.73 & 499 & 17.3 & 5.5 & 3.26 \\
+    GN+Armijo ($\alpha\!\le\!1$) & 0.30 & 0.177 (0.189) & 0.111 & 24.51 & 199 & 11.9 & \textbf{5.4} & 3.01 \\
+    GN+TR (Alg.~4.1) & 0.30 & 0.177 (0.187) & 0.110 & 24.49 & 192 & 11.2 & \textbf{5.4} & 2.26 \\
+    \bottomrule
+  \end{tabular}}
+  \par\vspace{1.2pt}\raggedright\scriptsize
+  $^\S$3D Grid searches box $[-0.10,0.10]^3$. Three additional $300\text{M}$ runs omitted for space: \texttt{CEM-3} ($\rho\!=\!0.10$, $0.900$), \texttt{Ray-GN} ($\rho\!=\!0.10$, $0.892$), and \texttt{3D Grid+Patch} ($0.863$).
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig4_scaling_crossover_tasks.pdf}
+  \caption{\textbf{Full 8-scale crossover law, multi-task geometry decomposition, and Pareto frontier.} \textbf{(a)}~\texttt{Reach} ($22\text{M}$--$8\text{B}$, $n\!=\!20$): \texttt{CEM-128} wins steady-state wall clock below saturation ($22\text{M}$--$1\text{B}$) at lower reward, then \texttt{Ray-GN} crosses below \texttt{CEM-128} at $2\text{B}$, $4\text{B}$, and $8\text{B}$. \textbf{(b)}~Task-geometry specificity across \texttt{ObjectReach} ($300\text{M}$--$8\text{B}$), \texttt{ObstacleReach} ($300\text{M}$/$1\text{B}$), and \texttt{ObjectPush} ($300\text{M}$): patch-weighted GN unlocks small-object grasping and $4\text{B}$/$8\text{B}$ \texttt{ObjectReach} ($0.80$--$0.83$ vs.\ $0.38$--$0.49$ \texttt{CEM-128}), while $1\text{B}$ \texttt{ObstacleReach} favors Gaussian-smoothed GN or View-0 sampling. \textbf{(c)}~\texttt{Reach} $300\text{M}$ steady-state Time--Reward--VRAM Pareto frontier (marker area $\propto$ peak VRAM).}
+  \label{fig:scaling_tasks}
+\end{figure*}
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \caption{\textbf{8-Scale \texttt{Reach} Scaling \& Wall-Clock Crossover ($n\!=\!20$ per Cell, $480$ Shown from $1{,}280$ Total \texttt{Reach} Episodes).} All rows use uniform $\rho\!=\!0.30\text{ m}$. Bold marks best reward and fastest steady-state time $t_{\text{st}}$ (s) per scale.}
+  \label{tab:reach_8scale}
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    & \multicolumn{2}{c}{CEM-128 (640 r)} & \multicolumn{2}{c}{Smooth-GN (1.85k r)} & \multicolumn{2}{c}{Ray-GN ($\sim$310 r)} \\
+    \cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+    Scale & Final & $t_{\text{st}}$ (s) & Final & $t_{\text{st}}$ (s) & Final & $t_{\text{st}}$ (s) \\
+    \midrule
+    22M  & 0.785 & \textbf{3.6}  & 0.857 & 12.6  & \textbf{0.967} & 5.0 \\
+    50M  & 0.796 & \textbf{4.6}  & \textbf{0.855} & 16.0  & 0.718 & 6.7 \\
+    100M & 0.690 & \textbf{6.1}  & 0.791 & 20.9  & \textbf{0.889} & 8.2 \\
+    300M & 0.738 & \textbf{10.8} & 0.910 & 36.9  & \textbf{0.980} & 12.4 \\
+    1B   & 0.747 & \textbf{19.2} & 0.788 & 64.5  & \textbf{0.905}$^\dagger$ & 22.4 \\
+    2B   & 0.825 & 30.6          & 0.852 & 93.7  & \textbf{0.944} & \textbf{21.5} \\
+    4B   & 0.802 & 54.2          & \textbf{0.867} & 162.0 & 0.865 & \textbf{30.8} \\
+    8B   & 0.819 & 100.4         & 0.862 & 311.2 & \textbf{0.891} & \textbf{66.0} \\
+    \bottomrule
+  \end{tabular}
+  \par\vspace{1.5pt}\raggedright\scriptsize
+  $^\dagger$At $\rho\!=\!0.10\text{ m}$, \texttt{Ray-GN} achieves $0.749$ ($50\text{M}$), $0.899$ ($100\text{M}$), and $0.951$ ($1\text{B}$, $22.2\text{ s}$).
+\end{table}
+
+\textbf{8-scale \texttt{Reach} scaling and the Hardware Saturation Crossover Law (Fig.~\ref{fig:scaling_tasks}a, Table~\ref{tab:reach_8scale}).} Evaluating all 8 scales ($22\text{M}$--$8\text{B}$, $n\!=\!20$ each, $1{,}280$ total \texttt{Reach} episodes across 64 cells) matches the mechanism predicted by the single-call batch roofline:
+\begin{itemize}
+  \item \textbf{Below saturation ($22\text{M}$--$1\text{B}$):} Properly batched roofline \texttt{CEM-128} is faster in steady-state wall clock than \texttt{Ray-GN} ($3.6$--$19.2\text{ s}$ vs.\ $5.0$--$22.4\text{ s}$), confirming that light sampling retains a raw latency edge while the GPU stays unsaturated. That speed comes at a steep accuracy and memory penalty: \texttt{CEM-128} trails \texttt{Ray-GN} by $16$--$24$ reward points on four of five scales ($0.690$--$0.785$ vs.\ $0.889$--$0.980$, excluding $50\text{M}$ where \texttt{CEM-128} scores $0.796$ vs.\ $0.718$) and consumes $2.2\times$--$3.2\times$ more VRAM, while \texttt{Ray-GN} remains $8\times$--$12\times$ faster than \texttt{CEM-Heavy}.
+  \item \textbf{At and above saturation ($2\text{B}$, $4\text{B}$, $8\text{B}$):} Once GPU batching saturates at $B\!=\!4$--$8$, \texttt{Ray-GN} crosses over and beats even \texttt{CEM-128} in \emph{raw steady-state wall clock} as well as accuracy: $21.5\text{ s}$ vs.\ $30.6\text{ s}$ ($1.43\times$ faster) at $2\text{B}$ ($0.944$ vs.\ $0.825$, $p_{\text{Holm}}\!=\!0.011$), $30.8\text{ s}$ vs.\ $54.2\text{ s}$ ($1.76\times$ faster) at $4\text{B}$ ($0.865$ vs.\ $0.802$), and $66.0\text{ s}$ vs.\ $100.4\text{ s}$ ($1.52\times$ faster) at $8\text{B}$ ($0.891$ vs.\ $0.819$, $p_{\text{raw}}\!=\!0.027$, $p_{\text{Holm}}\!=\!0.080$), while running $4.4\times$--$5.3\times$ faster than \texttt{Smooth-GN}.
+  \item \textbf{Scope boundaries on \texttt{Reach}:} (i)~At $50\text{M}$, \texttt{Ray-GN} dips to $0.718$ mean ($0.949$ med) due to several stalled seeds while \texttt{Smooth-GN} scores $0.855$; (ii)~whole-arm \texttt{Reach} peaks at $300\text{M}$ ($0.980$) rather than $4\text{B}$/$8\text{B}$ ($0.865$/$0.891$); and (iii)~patch weighting degrades whole-arm \texttt{Reach} across all six tested scales ($22\text{M}$--$2\text{B}$) for \texttt{Smooth-GN} and relative to $\rho\!=\!0.30$ for \texttt{Ray-GN} (and on $5/6$ scales at matched $\rho\!=\!0.10$, tied only at $300\text{M}$: $0.905$ vs.\ $0.892$, $p_{\text{raw}}\!=\!0.596$; not tested at $4\text{B}$/$8\text{B}$), because concentrating cost on small arm-tip changes discards global pose cues.
+\end{itemize}
+
+\begin{table*}[t!]
+  \centering
+  \scriptsize
+  \caption{\textbf{Matched \texttt{ObjectReach} ($H\!=\!1$, $300\text{M}$--$8\text{B}$, $n\!=\!20$ except $1\text{B}$ Eager \texttt{L-BFGS} $n\!=\!13/11$).} $t_{\text{st}}$ = steady-state plan time/ep (s). Best full-$n\!=\!20$ reward per scale in bold.}
+  \label{tab:objreach}
+  \setlength{\tabcolsep}{3.4pt}
+  \begin{tabular}{@{}lcrrrrrrrrrrrr@{}}
+    \toprule
+    & & \multicolumn{3}{c}{300M ($n\!=\!20$)} & \multicolumn{3}{c}{1B ($n\!=\!20$)} & \multicolumn{3}{c}{4B ($n\!=\!20$)} & \multicolumn{3}{c}{8B ($n\!=\!20$)} \\
+    \cmidrule(lr){3-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}\cmidrule(lr){12-14}
+    Planner & $\rho$ & Final & $d_T$ & $t_{\text{st}}$ & Final & $d_T$ & $t_{\text{st}}$ & Final & $d_T$ & $t_{\text{st}}$ & Final & $d_T$ & $t_{\text{st}}$ \\
+    \midrule
+    CEM-128 (640 r)       & 0.30 & 0.285 & 21.3 & 10.9  & 0.429 & 12.4 & 19.2  & 0.488 & 9.15 & 55.3  & 0.376 & 13.3 & 102.4 \\
+    CEM-3 (15.4k r)       & 0.30 & 0.430 & 17.1 & 257.3 & 0.704 & 5.23 & 466.8 & ---   & ---  & ---   & ---   & ---  & --- \\
+    CEM-3 (15.4k r)       & 0.10 & 0.608 & 10.3 & 260.8 & 0.794 & 4.19 & 461.0 & ---   & ---  & ---   & ---   & ---  & --- \\
+    L-BFGS ($K\!=\!32$)   & 0.30 & 0.226 & 20.5 & 57.8  & 0.131$^\ddagger$ & 18.8 & 552.7 & --- & --- & --- & --- & --- & --- \\
+    L-BFGS ($K\!=\!32$)   & 0.10 & 0.550 & 10.8 & 58.1  & 0.835$^\ddagger$ & 2.88 & 558.4 & --- & --- & --- & --- & --- & --- \\
+    3D Grid Oracle$^\S$   & 0.10 & 0.630 & 6.91 & 31.8 & 0.705 & 6.73 & 57.2 & --- & --- & --- & --- & --- & --- \\
+    \midrule
+    GN+Armijo / GN+TR     & 0.10 & 0.200 / 0.201 & 14.2 / 14.2 & 10.1 / 9.1 & --- & --- & --- & --- & --- & --- & --- & --- & --- \\
+    Plain GN / SeqLS      & 0.10 & 0.432 / 0.495 & 11.4 / 10.5 & 11.9 / 15.4 & --- / 0.532 & --- / 8.23 & --- / 23.5 & --- & --- & --- & --- & --- & --- \\
+    Smooth-GN (1.85k r)   & 0.10 & 0.530 & 11.3 & 37.1  & \textbf{0.822} & \textbf{3.06} & 64.2  & ---   & ---  & ---   & ---   & ---  & --- \\
+    Smooth+Patch (1.85k r)& 0.10 & \textbf{0.759} & \textbf{4.00} & 36.7  & 0.779 & 3.54 & 63.9  & 0.803 & 3.18 & 163.1 & \textbf{0.827} & \textbf{2.83} & 310.0 \\
+    \textbf{Ray-GN} ($\sim$270 r) & 0.10 & 0.600 & 10.0 & \textbf{10.2} & 0.816 & 3.84 & \textbf{17.8} & --- & --- & --- & --- & --- & --- \\
+    \textbf{Ray-GN+Patch} ($\sim$300 r) & 0.10 & 0.699 & 6.37 & 12.2 & 0.708 & 5.37 & 19.8 & \textbf{0.831} & \textbf{2.70} & \textbf{29.4} & 0.801 & 3.30 & \textbf{61.9} \\
+    \bottomrule
+  \end{tabular}
+  \par\vspace{1.5pt}\raggedright\scriptsize
+  $^\ddagger$1B \texttt{L-BFGS} ran eager \texttt{fp16} ($n\!=\!13$ for $\rho\!=\!0.10$, $n\!=\!11$ for $\rho\!=\!0.30$) due to the $>20\text{ min}$ 40-layer backward compile wall; on those exact $n\!=\!13$ completed setups, \texttt{Ray-GN} averages $0.888$ ($p_{\text{raw}}\!=\!0.057$) and \texttt{Smooth-GN} averages $0.861$ (the 7 unfinished setups are harder). $^\S$3D Grid searches box $[-0.10,0.10]^3$ ($0.630$ patched / $0.617$ unpatched on $300\text{M}$; $0.705$ unpatched / $0.633$ patched on $1\text{B}$).
+\end{table*}
+
+\subsection{\texttt{ObjectReach} ($300\text{M}$--$8\text{B}$): Identifiable Bounds, Patch Focus, and Scale}
+Whereas whole-arm \texttt{Reach} saturates by $300\text{M}$, carrying a small grasped object to a target (\texttt{ObjectReach}, Table~\ref{tab:objreach}) reveals dramatic gains from combining identifiable bounds ($\rho\!=\!0.10\text{ m}$), change-weighted patches, and predictor scale:
+\begin{itemize}
+  \item \textbf{Identifiable ball rescues shooting and CEM:} Shrinking $\rho\!=\!0.30\!\to\!0.10\text{ m}$ lifts $300\text{M}$ \texttt{CEM-3} $+0.179$ ($0.430\!\to\!0.608$, $p_{\text{raw}}\!=\!0.020$), $300\text{M}$ compiled \texttt{L-BFGS} $+0.324$ ($0.226\!\to\!0.550$, $p_{\text{raw}}\!=\!0.0026$), $1\text{B}$ \texttt{Ray-GN} $+0.166$ ($0.649\!\to\!0.816$), and $1\text{B}$ eager \texttt{L-BFGS} $+0.715$ on $n\!=\!11$ paired setups ($0.131\!\to\!0.847$ paired; $0.835$ over $n\!=\!13$, $11/0/0$ wins, $p_{\text{raw}}\!=\!9.8\!\times\!10^{-4}$).
+  \item \textbf{Classical GN collapses identically:} At $300\text{M}$, \texttt{GN+Armijo} ($0.200$) and \texttt{GN+TR} ($0.201$) again stall, beaten $+0.499$/$+0.497$ by \texttt{Ray-GN+Patch} ($0.699$, $18/1/1$, $p_{\text{Holm}}\!=\!0.025$).
+  \item \textbf{$4\text{B}$ and $8\text{B}$ deliver $+0.34$ to $+0.43$ over \texttt{CEM-128} at faster steady-state speed:} Across $300\text{M}\!\to\!8\text{B}$, \texttt{CEM-128} remains trapped at $0.285$--$0.488$. By contrast, \texttt{Ray-GN+Patch} ($\rho\!=\!0.10$) reaches $\mathbf{0.831}$ ($2.70\text{ cm}$, $29.4\text{ s}$ steady-state) on $4\text{B}$ ($+0.343$ over \texttt{CEM-128}, $p_{\text{Holm}}\!=\!6.4\!\times\!10^{-4}$, $1.88\times$ faster than \texttt{CEM-128} and $5.55\times$ faster than \texttt{Smooth+Patch}) and $0.801$ ($3.30\text{ cm}$, $61.9\text{ s}$) on $8\text{B}$ ($+0.425$ over \texttt{CEM-128}, $p_{\text{Holm}}\!=\!1.3\!\times\!10^{-4}$, $1.65\times$ faster than \texttt{CEM-128} and $5.01\times$ faster than \texttt{Smooth+Patch}'s $0.827$ at $310.0\text{ s}$, $p_{\text{raw}}\!=\!0.546$). On $1\text{B}$, unpatched \texttt{Ray-GN} ($\rho\!=\!0.10$) achieves $0.816$ in $17.8\text{ s}$ steady-state ($1.08\times$ faster than \texttt{CEM-128}, $25.9\times$ faster than \texttt{CEM-3}). Note that $4\text{B}$ was pretrained to $450\text{k}$ steps vs.\ $300\text{k}$ for $8\text{B}$, consistent with $4\text{B}$ slightly edging $8\text{B}$ on \texttt{Ray-GN+Patch}.
+\end{itemize}
+
+\subsection{Multi-Step ($H\!=\!5$) \texttt{ObstacleReach} and \texttt{ObjectPush}}
+Scaling $H\!=\!5$ evaluation to $n\!=\!20$ on $300\text{M}$--$1\text{B}$ (and $n\!=\!9$--$20$ on $4\text{B}$--$8\text{B}$, Table~\ref{tab:h5}) delineates the exact horizon boundary between local second-order extrapolation and wide smoothing or global sampling:
+\begin{itemize}
+  \item \textbf{\texttt{ObstacleReach} ($H\!=\!5$):} At $300\text{M}$ ($n\!=\!20$), \texttt{Smooth+Patch} leads at $\mathbf{0.746}$ ($12.3\text{ cm}$, $782.5\text{ s}$ steady), followed by \texttt{Smooth-GN} ($0.660$) and \texttt{Ray-GN+Patch} ($0.596$, $213.9\text{ s}$ --- $3.66\times$ faster than \texttt{Smooth+Patch} and $+0.266$ over unpatched \texttt{Ray-GN} $0.330$, $p_{\text{raw}}\!=\!0.014$). On $300\text{M}$ at full $n\!=\!20$, dual \texttt{CEM-128} ($0.461$) edges View-0 \texttt{CEM-128} ($0.439$). At $1\text{B}$, View-0 \texttt{CEM-128} ($0.448$) beats dual \texttt{CEM-128} ($0.393$) and \texttt{Ray-GN+Patch} ($0.293$), while Gaussian-smoothed \texttt{Smooth-GN} ($0.664$, $n\!=\!19$) and \texttt{Smooth+Patch} ($0.622$, $n\!=\!20$) dominate. On partial-completion $4\text{B}$/$8\text{B}$ runs, zero-order \texttt{CEM-128} / \texttt{CEM-128 (V0)} ($0.503$ at $4\text{B}$, $n\!=\!18$; $0.444$ at $8\text{B}$, $n\!=\!13$) leads local \texttt{Ray-GN+Patch} ($0.408$ at $4\text{B}$, $n\!=\!20$; $0.262$ at $8\text{B}$, $n\!=\!9$) in mean reward, with wide paired variance on the partial intersections ($p_{\text{raw}}\!=\!0.35$ at $4\text{B}$; $0.401$ vs.\ $0.298$ on $n\!=\!7$ paired at $8\text{B}$, $p_{\text{raw}}\!=\!0.94$). Across scales, sharper non-convex $H\!=\!5$ obstacle basins demand wide smoothing ($\sigma_0\!=\!0.20\text{ m}$) or global sampling rather than narrow local finite differences.
+  \item \textbf{\texttt{ObjectPush} ($H\!=\!5$):} On $300\text{M}$ ($n\!=\!20$) and $1\text{B}$, uniform-cost local planners stall completely (\texttt{Smooth-GN} and \texttt{Ray-GN} $=0.002$), while change-weighted patches or View-0 sampling lift performance to $0.062$--$0.103$ (\texttt{300m Ray-GN+Patch} $0.087$ vs.\ unpatched $0.002$, $p_{\text{raw}}\!=\!0.009$). Scale unlocks the first substantive pushing progress at $4\text{B}$ and $8\text{B}$: \texttt{4B CEM-128 (V0)} reaches $0.194$ ($n\!=\!10$), and \texttt{8B Ray-GN+Patch} reaches $0.226$ ($n\!=\!11$, med $0.190$, $2{,}217\text{ s}$) vs.\ $0.142$ for \texttt{8B CEM-128 (V0)} ($n\!=\!12$, $2{,}379\text{ s}$); on the $n\!=\!10$ paired $8\text{B}$ intersection, the two sit closer at $0.178$ vs.\ $0.149$ ($4/5/1$, $p_{\text{raw}}\!=\!0.91$), with the unpaired mean lifted by one additional completed setup.
+\end{itemize}
+
+\begin{table*}[t]
+  \centering
+  \scriptsize
+  \caption{\textbf{Multi-Step ($H\!=\!5$) \texttt{ObstacleReach} (left) and \texttt{ObjectPush} (right) Across $300\text{M}$--$8\text{B}$.} One row per planner with exact completed $n$, mean (median) final reward, terminal error $d_T$ (cm), equivalent forward rollouts, and steady-state plan time $t_{\text{st}}$ (s).}
+  \label{tab:h5}
+  \begin{minipage}[t]{0.505\textwidth}
+    \vspace{0pt}\centering
+    \setlength{\tabcolsep}{2.5pt}
+    \resizebox{\linewidth}{!}{%
+    \begin{tabular}{@{}llrrrrr@{}}
+      \toprule
+      \multicolumn{7}{c}{\textbf{\texttt{ObstacleReach} ($H\!=\!5$)}} \\
+      \midrule
+      Scale & Planner & $n$ & Final (med) & $d_T$ & Roll. & $t_{\text{st}}$ \\
+      \midrule
+      300M & \textbf{Smooth+Patch} & 20 & \textbf{0.746} (0.776) & 12.3 & 6,678 & 782.5 \\
+      300M & Smooth-GN & 20 & 0.660 (0.762) & 16.8 & 6,678 & 788.2 \\
+      300M & Ray-GN+Patch & 20 & 0.596 (0.644) & 19.7 & 1,592 & \textbf{213.9} \\
+      300M & CEM$\to$GN V0 & 20 & 0.486 (0.455) & 24.7 & 2,750 & 339.8 \\
+      300M & CEM-128 (dual) & 20 & 0.461 (0.570) & 26.7 & 2,304 & 254.8 \\
+      300M & CEM-128 (V0) & 20 & 0.439 (0.486) & 27.5 & 2,304 & 256.9 \\
+      300M & Ray-GN (unif.) & 20 & 0.330 (0.370) & 32.8 & 1,606 & 215.1 \\
+      \midrule
+      1B & \textbf{Smooth-GN} & 19 & \textbf{0.664} (0.716) & 16.2 & 6,678 & 1365.2 \\
+      1B & Smooth+Patch & 20 & 0.622 (0.646) & 18.4 & 6,678 & 1367.4 \\
+      1B & CEM-128 (V0) & 20 & 0.448 (0.420) & 26.7 & 2,304 & 446.7 \\
+      1B & Ray-GN (unif.) & 20 & 0.424 (0.425) & 29.1 & 1,581 & \textbf{437.1} \\
+      1B & CEM-128 (dual) & 20 & 0.393 (0.334) & 30.5 & 2,304 & 447.5 \\
+      1B & Ray-GN+Patch & 20 & 0.293 (0.237) & 34.8 & 1,600 & 439.4 \\
+      \midrule
+      4B & \textbf{CEM-128 (V0)} & 18 & \textbf{0.503} (0.469) & 24.0 & 2,304 & 1159.0 \\
+      4B & Ray-GN+Patch & 20 & 0.408 (0.413) & 30.7 & 1,578 & \textbf{936.5} \\
+      8B & \textbf{CEM-128 (dual)} & 13 & \textbf{0.444} (0.455) & 27.3 & 2,304 & 2333.5 \\
+      8B & CEM-128 (V0) & 10 & 0.357 (0.261) & 30.9 & 2,304 & 2350.1 \\
+      8B & Ray-GN+Patch & 9 & 0.262 (0.273) & 35.5 & 1,565 & \textbf{2130.3} \\
+      \bottomrule
+    \end{tabular}}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.48\textwidth}
+    \vspace{0pt}\centering
+    \setlength{\tabcolsep}{2.5pt}
+    \resizebox{\linewidth}{!}{%
+    \begin{tabular}{@{}llrrrrr@{}}
+      \toprule
+      \multicolumn{7}{c}{\textbf{\texttt{ObjectPush} ($H\!=\!5$)}} \\
+      \midrule
+      Scale & Planner & $n$ & Final (med) & $d_T$ & Roll. & $t_{\text{st}}$ \\
+      \midrule
+      300M & \textbf{CEM-128 (V0)} & 20 & \textbf{0.103} (0.022) & 12.3 & 2,304 & 254.9 \\
+      300M & Ray-GN+Patch & 20 & 0.087 (0.010) & 15.4 & 1,648 & 219.3 \\
+      300M & CEM-128 (dual) & 20 & 0.055 (0.005) & 12.0 & 2,304 & 255.0 \\
+      300M & Smooth+Patch & 20 & 0.051 (0.000) & 16.1 & 6,678 & 787.1 \\
+      300M & Smooth-GN & 20 & 0.002 (0.002) & 12.3 & 6,678 & 789.4 \\
+      300M & Ray-GN (unif.) & 20 & 0.002 (0.002) & 12.3 & 990 & \textbf{146.8} \\
+      \midrule
+      1B & \textbf{Ray-GN+Patch} & 8 & \textbf{0.078} (0.009) & 16.3 & 1,638 & \textbf{452.7} \\
+      1B & Smooth+Patch & 14 & 0.068 (0.017) & 20.8 & 6,678 & 1366.8 \\
+      1B & CEM-128 (V0) & 14 & 0.062 (0.021) & 13.8 & 2,304 & 504.8 \\
+      1B & Smooth-GN & 20 & 0.002 (0.002) & 12.3 & 6,678 & 1371.4 \\
+      \midrule
+      4B & \textbf{CEM-128 (V0)} & 10 & \textbf{0.194} (0.121) & 12.7 & 2,304 & 1151.9 \\
+      4B & Ray-GN+Patch & 14 & 0.053 (0.004) & 23.5 & 1,615 & \textbf{982.0} \\
+      \midrule
+      8B & \textbf{Ray-GN+Patch} & 11 & \textbf{0.226} (0.190) & 12.8 & 1,624 & \textbf{2216.8} \\
+      8B & CEM-128 (V0) & 12 & 0.142 (0.093) & 12.1 & 2,304 & 2379.4 \\
+      \bottomrule
+    \end{tabular}}
+  \end{minipage}
+\end{table*}
+
+\section{Conclusion}
+Across $2{,}843$ homogeneous A100-40GB closed-loop episodes spanning eight RoboJEPA scales ($22\text{M}$--$8\text{B}$), our controlled study resolves three factors that sampling-only evaluations conflated: \emph{optimizer step geometry}, \emph{GPU batch saturation}, and \emph{frozen world-model faithfulness}.
+\begin{enumerate}
+  \item \textbf{Geometry:} Classical step-size controllers ($\alpha\!\le\!1$ Armijo and trust-region GN) collapse identically on curved frozen manifolds ($0.177$ on \texttt{Reach}, $0.200$--$0.201$ on \texttt{ObjectReach}). Unlocking super-unit ray extrapolation (\texttt{Ray-GN}) is the decisive fix, solving $H\!=\!1$ manipulation to $0.980$ ($300\text{M}$ \texttt{Reach}) and $0.831$/$0.801$ ($4\text{B}$/$8\text{B}$ \texttt{ObjectReach}) in $\sim\!300$ rollouts with zero backpropagation.
+  \item \textbf{Hardware crossover:} Once upstream CEM is roofline-fixed and uniformly compiled, light \texttt{CEM-128} wins wall clock below saturation ($22\text{M}$--$1\text{B}$), but halving VRAM ceilings ($512\!\to\!16$ OOM) collapse batching gain from $9.6\times$ to $2.9\times$. Above saturation ($2\text{B}$--$8\text{B}$), \texttt{Ray-GN} beats even \texttt{CEM-128} in raw steady-state wall clock ($1.4\times$--$1.8\times$ faster on \texttt{Reach}; up to $1.9\times$ on $4\text{B}$ \texttt{ObjectReach}) while cutting VRAM up to $3.2\times$ and measured energy $45.7\times$ relative to official CEM.
+  \item \textbf{Faithfulness limits:} Scaling $300\text{M}\!\to\!8\text{B}$ cuts $H\!=\!1$ anti-goal predictor contraction $5\times$ on \texttt{ObjectReach} and unlocks the first substantive $H\!=\!5$ pushing ($0.194$--$0.226$ on partial $4\text{B}$/$8\text{B}$ runs), while persistent micro-step contraction ($95$--$100\%$) and non-convex $H\!=\!5$ obstacle landscapes still require wide smoothing (\texttt{Smooth-GN}) or global sampling.
+\end{enumerate}
+
+Taken together, these results show that frozen visual world models do not require brute-force sampling at inference: matching optimizer geometry to the predictor's curvature, identifiable action bounds, and hardware saturation regime turns second-order planning from a $0.177$ collapse into a faster, lower-memory, and orders-of-magnitude more energy-efficient default as predictors scale to multi-billion parameters.
+
+\IEEEtriggeratref{3}
+\begin{thebibliography}{10}\footnotesize
+\bibitem{zholus2026robojepa}
+A.~Zholus \emph{et~al.}, ``RoboJEPA: Scaling robotic latent world models,'' \emph{arXiv:2610.10515}, 2026.
+\bibitem{assran2025vjepa2}
+M.~Assran \emph{et~al.}, ``V-JEPA 2: Self-supervised video models enable understanding, prediction and planning,'' \emph{arXiv:2506.09985}, 2025.
+\bibitem{wang2026straightening}
+Y.~Wang, O.~Bounou, G.~Zhou, R.~Balestriero, T.~G.~J. Rudner, Y.~LeCun, and M.~Ren, ``Temporal straightening for latent planning,'' \emph{arXiv:2603.12231}, 2026.
+\bibitem{pham2026leap}
+P.~Pham and A.~Bera, ``Latent energy action planning with world models,'' \emph{arXiv:2609.03294}, 2026.
+\bibitem{hansen2024tdmpc2}
+N.~Hansen, H.~Su, and X.~Wang, ``TD-MPC2: Scalable, robust world models for continuous control,'' in \emph{Proc.\ ICLR}, 2024.
+\bibitem{zhou2024dinowm}
+G.~Zhou, H.~Pan, Y.~LeCun, and L.~Pinto, ``DINO-WM: World models on pre-trained visual features enable zero-shot planning,'' \emph{arXiv:2411.04983}, 2024.
+\bibitem{nasiriany2024robocasa}
+S.~Nasiriany \emph{et~al.}, ``RoboCasa: Large-scale simulation of everyday tasks for generalist robots,'' in \emph{Proc.\ RSS}, 2024.
+\bibitem{rubinstein2004cem}
+R.~Y. Rubinstein and D.~P. Kroese, \emph{The Cross-Entropy Method: A Unified Approach to Combinatorial Optimization, Monte-Carlo Simulation and Machine Learning}. Springer, 2004.
+\bibitem{nocedal2006numerical}
+J.~Nocedal and S.~J. Wright, \emph{Numerical Optimization}, 2nd~ed. Springer, 2006.
+\bibitem{laiz2026limits}
+R.~Gonz\'alez Laiz and S.~Schneider, ``Understanding the limits of latent world models,'' \emph{arXiv:2610.37588}, 2026.
+\end{thebibliography}
+
+\end{document}
