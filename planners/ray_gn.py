@@ -147,6 +147,11 @@ class GNResult:
     stop_reason: str
     trace: List[Tuple[int, float, float]] = field(default_factory=list)
     alpha_hist: List[float] = field(default_factory=list)
+    seq_calls: int = 0
+    raw_step_norms: List[float] = field(default_factory=list)
+    exec_step_norms: List[float] = field(default_factory=list)
+    eff_extrap_ratio: float = 0.0
+    alpha_ge4_frac: float = 0.0
 
 
 @dataclass
@@ -302,6 +307,33 @@ def build_fd_stencil(
     raise ValueError(f"Unknown fd_mode: {fd_mode!r}")
 
 
+def _resolve_patch_weights(
+    patch_w: Optional[torch.Tensor],
+    V: int,
+    D: int,
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """Normalize optional patch weights (`core.Scorer.pw` [1, V, D], [V, D], or [V, P]) to [V, D] fp32 on `device`."""
+    if patch_w is None:
+        return None
+    pw = patch_w.detach().float().to(device)
+    if pw.ndim == 3:
+        if pw.shape[0] != 1 or pw.shape[1] != V:
+            raise ValueError(f"Expected patch_w of shape [1, {V}, D|P], got {tuple(pw.shape)}")
+        pw = pw[0]
+    elif pw.ndim != 2 or pw.shape[0] != V:
+        raise ValueError(f"Expected patch_w of shape [{V}, D|P] or [1, {V}, D|P], got {tuple(pw.shape)}")
+    if pw.shape[1] != D:
+        if pw.shape[1] <= 0 or D % pw.shape[1] != 0:
+            raise ValueError(f"patch_w trailing dim {pw.shape[1]} does not divide feature dim D={D}")
+        pw = pw.repeat_interleave(D // pw.shape[1], dim=1)
+    if not bool(torch.isfinite(pw).all().item()):
+        raise ValueError("patch_w contains non-finite entries")
+    if bool((pw < 0.0).any().item()):
+        raise ValueError("patch_w must be non-negative")
+    return pw
+
+
 def accumulate_normal_equations(
     F_base: torch.Tensor,
     F_stencil: torch.Tensor,
@@ -312,15 +344,18 @@ def accumulate_normal_equations(
     fd_mode: str = "central",
     delta_frac: float = 0.1,
     delta_floor: float = 1e-8,
+    patch_w: Optional[torch.Tensor] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Assemble Gauss-Newton normal equations (H_GN, g) in CPU float64 without VRAM blowup.
 
-    Given residual r_{v,k} = F_{base,v,k} - G_{v,k} (shape [V, D]) and Jacobian J_{v,k,i} = dF_{v,k}/du_i:
-      - loss == "l1" (IRLS majorizer of smoothed L1):
+    Given residual r_{v,k} = F_{base,v,k} - G_{v,k} (shape [V, D]), optional non-negative patch
+    weights p_{v,k} (`core.Scorer.pw`, mean 1 per view when PLAN_PATCH_POW > 0), and Jacobian
+    J_{v,k,i} = dF_{v,k}/du_i:
+      - loss == "l1" (IRLS majorizer of patch-weighted smoothed L1):
             delta = max(delta_frac * median(|r|), delta_floor)
-            W_{v,k} = (w_v / D) / sqrt(r_{v,k}^2 + delta^2)
-      - loss == "l2" (direct Gauss-Newton on 0.5 * J2):
-            W_{v,k} = w_v / D
+            W_{v,k} = (w_v / D) * p_{v,k} / sqrt(r_{v,k}^2 + delta^2)
+      - loss == "l2" (direct Gauss-Newton on 0.5 * patch-weighted J2):
+            W_{v,k} = (w_v / D) * p_{v,k}
     Accumulates view-by-view on device:
         H_GN = sum_v J_v^T W_v J_v   in R^{n x n}
         g    = sum_v J_v^T W_v r_v   in R^{n}
@@ -337,9 +372,14 @@ def accumulate_normal_equations(
         V, D = r_all.shape
         n = int(denoms.shape[0])
         inv_denoms = (1.0 / denoms.to(device=device, dtype=torch.float32)).unsqueeze(-1)  # [n, 1]
+        pw_2d = _resolve_patch_weights(patch_w, V, D, device)
 
         if loss == "l1":
-            med = float(r_all.abs().median().item())
+            if pw_2d is not None:
+                active = pw_2d > 0.0
+                med = float(r_all[active].abs().median().item()) if bool(active.any().item()) else 0.0
+            else:
+                med = float(r_all.abs().median().item())
             delta = max(delta_frac * med, delta_floor)
             delta_sq = delta * delta
         elif loss == "l2":
@@ -365,16 +405,23 @@ def accumulate_normal_equations(
 
             # Rescale by 1/sqrt(D) before matmul to prevent even extreme float32 overflow on large D
             inv_sqrt_D = 1.0 / math.sqrt(float(D))
+            sqrt_pw_v = pw_2d[v].sqrt() if pw_2d is not None else None
             if loss == "l1":
                 sw_v = torch.rsqrt(r_v * r_v + delta_sq).sqrt()  # [D]
+                if sqrt_pw_v is not None:
+                    sw_v = sw_v * sqrt_pw_v
                 J_v = (J_v * sw_v.unsqueeze(0)) * inv_sqrt_D
                 r_weighted = (r_v * sw_v) * inv_sqrt_D
                 H_v = (J_v @ J_v.T).to(device="cpu", dtype=torch.float64).numpy()
                 g_v = (J_v @ r_weighted).to(device="cpu", dtype=torch.float64).numpy()
                 del sw_v, r_weighted
             else:
-                J_v = J_v * inv_sqrt_D
-                r_scaled = r_v * inv_sqrt_D
+                if sqrt_pw_v is not None:
+                    J_v = (J_v * sqrt_pw_v.unsqueeze(0)) * inv_sqrt_D
+                    r_scaled = (r_v * sqrt_pw_v) * inv_sqrt_D
+                else:
+                    J_v = J_v * inv_sqrt_D
+                    r_scaled = r_v * inv_sqrt_D
                 H_v = (J_v @ J_v.T).to(device="cpu", dtype=torch.float64).numpy()
                 g_v = (J_v @ r_scaled).to(device="cpu", dtype=torch.float64).numpy()
                 del r_scaled
@@ -382,7 +429,7 @@ def accumulate_normal_equations(
             w_v = float(w_cpu[v])
             H_cpu += w_v * H_v
             g_cpu += w_v * g_v
-            del J_v
+            del J_v, sqrt_pw_v
 
     H_cpu = 0.5 * (H_cpu + H_cpu.T)
     return H_cpu, g_cpu
@@ -553,6 +600,7 @@ class ShapedObjective:
         reg_smooth: float = 0.0,
         reg_curv: float = 0.0,
         change_floor: float = 0.15,
+        pw: Optional[torch.Tensor] = None,
     ) -> None:
         if cost_mode not in ("native", "norm", "change_norm"):
             raise ValueError(f"Unknown PLAN_COST_MODE={cost_mode!r} (expected native|norm|change_norm)")
@@ -564,11 +612,14 @@ class ShapedObjective:
         self.goal_raw = goal_raw.detach().float().to(self.device)
         self.view_weights = view_weights.detach().float().to(self.device)
         self.z0_raw = z0_raw.detach().float().to(self.device) if z0_raw is not None else None
+        V = int(self.goal_raw.shape[1])
         D = int(self.goal_raw.shape[-1])
         self.tok_dim = embed_dim if (embed_dim > 1 and D % embed_dim == 0) else D
         self.n_tokens = D // self.tok_dim
         self.sqrt_c = math.sqrt(float(self.tok_dim))
         self.is_cosine = cost_mode in ("norm", "change_norm")
+        pw_2d = _resolve_patch_weights(pw, V, D, self.device)
+        self.pw: Optional[torch.Tensor] = pw_2d.unsqueeze(0) if pw_2d is not None else None
 
         autocast_ctx = (
             torch.amp.autocast(device_type=self.device.type, enabled=False)
@@ -613,16 +664,23 @@ class ShapedObjective:
         diff = F_phi.float() - self.goal_phi.to(F_phi.device)
         if self.is_cosine:
             # 0.5 * mean((sqrt(C)*unit(F) - sqrt(C)*unit(G))^2) = mean_p(alpha_p * (1 - cos(f_p, g_p)))
-            per_view = 0.5 * diff.square().mean(-1)
+            err = 0.5 * diff.square()
         else:
-            per_view = diff.abs().mean(-1)
+            err = diff.abs()
+        if self.pw is not None:
+            err = err * self.pw.to(F_phi.device)
+        per_view = err.mean(-1)
         return (per_view * self.view_weights.to(F_phi.device)).sum(-1)
 
     def per_view_sims(self, F_phi: torch.Tensor) -> torch.Tensor:
         diff = F_phi.float() - self.goal_phi.to(F_phi.device)
         if self.is_cosine:
-            return -0.5 * diff.square().mean(-1)
-        return -diff.abs().mean(-1)
+            err = 0.5 * diff.square()
+        else:
+            err = diff.abs()
+        if self.pw is not None:
+            err = err * self.pw.to(F_phi.device)
+        return -err.mean(-1)
 
     def action_penalty_cpu(self, X_cpu: torch.Tensor) -> torch.Tensor:
         """Exact quadratic action effort + smoothness penalty [N] in CPU float32."""
@@ -680,26 +738,35 @@ def _eval_batch(
     X_dev = X_cpu.to(device=problem.device, dtype=torch.float32)
     R = int(X_cpu.shape[1])
     need_every = obj is not None and obj.reg_curv > 0.0 and R >= 2
-    with torch.no_grad():  # the precision is the call's (core.fp32)
-        if obj is None:
-            F = problem.features(X_dev)
-            J = problem.score.J(F).detach().float().cpu()
-            return F, J
-        if need_every:
-            F_all = problem.features(X_dev, every=True)
-            D = F_all.shape[-1] // R
-            F_last = F_all[..., (R - 1) * D :]
-            F_phi = obj.phi(F_last)
+    try:
+        with torch.no_grad():  # the precision is the call's (core.fp32)
+            if obj is None:
+                F = problem.features(X_dev)
+                J = problem.score.J(F).detach().float().cpu()
+                return F, J
+            if need_every:
+                F_all = problem.features(X_dev, every=True)
+                D = F_all.shape[-1] // R
+                F_last = F_all[..., (R - 1) * D :]
+                F_phi = obj.phi(F_last)
+                J_lat = obj.latent_cost(F_phi).detach().float().cpu()
+                J_curv = obj.curv_penalty_cpu(F_all, R)
+                del F_all
+                J = J_lat + obj.action_penalty_cpu(X_cpu) + J_curv
+                return F_phi, J
+            F_raw = problem.features(X_dev)
+            F_phi = obj.phi(F_raw)
             J_lat = obj.latent_cost(F_phi).detach().float().cpu()
-            J_curv = obj.curv_penalty_cpu(F_all, R)
-            del F_all
-            J = J_lat + obj.action_penalty_cpu(X_cpu) + J_curv
+            J = J_lat + obj.action_penalty_cpu(X_cpu)
             return F_phi, J
-        F_raw = problem.features(X_dev)
-        F_phi = obj.phi(F_raw)
-        J_lat = obj.latent_cost(F_phi).detach().float().cpu()
-        J = J_lat + obj.action_penalty_cpu(X_cpu)
-        return F_phi, J
+    except torch.cuda.OutOfMemoryError as exc:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(
+            f"[ray_gn] CUDA OOM in _eval_batch(batch={tuple(X_cpu.shape)}, need_every={need_every}): {exc}",
+            flush=True,
+        )
+        raise
 
 
 def gn_fd_optimize(
@@ -726,10 +793,12 @@ def gn_fd_optimize(
     n = 3 * R
     n_stencil = 2 * n if cfg.fd_mode == "central" else n
     rollouts_used = 0
+    seq_calls = 0
     trace: List[Tuple[int, float, float]] = []
     R_mat = obj.reg_matrix(R) if obj is not None else None
     goal_opt = obj.goal_phi if obj is not None else problem.score.goal
     w_opt = obj.view_weights if obj is not None else problem.score.w
+    pw_opt = obj.pw if obj is not None else getattr(problem.score, "pw", None)
     eff_loss = "l2" if (obj is not None and obj.is_cosine) else cfg.loss
 
     def _sims_of(F_one: torch.Tensor) -> torch.Tensor:
@@ -759,6 +828,7 @@ def gn_fd_optimize(
         X_init = torch.stack(init_batch, dim=0)
         F_init, J_init = _eval_batch(problem, X_init, obj=obj)
         rollouts_used += len(X_init)
+        seq_calls += 1
 
         # Pick strictly lower-J start (finite-safe)
         J_clean = torch.where(torch.isfinite(J_init), J_init, torch.full_like(J_init, math.inf))
@@ -775,12 +845,14 @@ def gn_fd_optimize(
             best_X=u_cur, best_F=F_cur, best_J=J_cur, best_S=S_cur,
             J_warm=J_warm, gn_iters=0, accepted=0, rollouts_used=rollouts_used,
             stop_reason="nonfinite_init" if not math.isfinite(J_cur) else "zero_iters",
-            trace=trace,
+            trace=trace, seq_calls=seq_calls,
         )
 
     gn_iters = 0
     accepted = 0
     alpha_hist: List[float] = []
+    raw_step_norms: List[float] = []
+    exec_step_norms: List[float] = []
     lam: Optional[float] = None
     lam_min = 1e-12
     lam_max = 1e6
@@ -807,6 +879,7 @@ def gn_fd_optimize(
             X_stencil, denoms = build_fd_stencil(u_cur, domain, cfg.fd_step, cfg.fd_mode)
             F_stencil, J_stencil = _eval_batch(problem, X_stencil, obj=obj)
             rollouts_used += len(X_stencil)
+            seq_calls += 1
             gn_iters += 1
 
             # Retain best stencil point across retries of this linearisation (already paid for)
@@ -824,6 +897,7 @@ def gn_fd_optimize(
                 F_cur, F_stencil, denoms, goal_opt, w_opt,
                 loss=eff_loss, fd_mode=cfg.fd_mode,
                 delta_frac=cfg.delta_frac, delta_floor=cfg.delta_floor,
+                patch_w=pw_opt,
             )
             del F_stencil
             if R_mat is not None:
@@ -886,6 +960,7 @@ def gn_fd_optimize(
             eigvals=eigvals, eigvecs=eigvecs,
             max_iters=cfg.qp_max_iters, tol=cfg.qp_tol,
         )
+        d_base_norm = float(np.linalg.norm(d_base))
         for alpha in cfg.step_alphas:
             u_try_np = domain.project_numpy(u_flat + float(alpha) * d_base)
             _maybe_add(u_try_np, 1.0, float(alpha))
@@ -905,12 +980,15 @@ def gn_fd_optimize(
         if not cand_list:
             # If the stencil itself found a strictly better point, keep it before stopping
             if st_best_J < J_cur and st_best_X is not None and st_best_F is not None:
+                u_prev = u_cur
                 u_cur = st_best_X
                 F_cur = st_best_F
                 J_cur = st_best_J
                 S_cur = _sims_of(F_cur)
                 accepted += 1
                 alpha_hist.append(0.0)
+                raw_step_norms.append(d_base_norm)
+                exec_step_norms.append(float((u_cur - u_prev).double().norm().item()))
                 trace.append((total_rollouts(), J_cur, round(time.time() - t_start, 3)))
             stop_reason = "step_tol"
             break
@@ -919,12 +997,14 @@ def gn_fd_optimize(
         X_cand = torch.stack(cand_list, dim=0)
         F_cand, J_cand = _eval_batch(problem, X_cand, obj=obj)
         rollouts_used += len(X_cand)
+        seq_calls += 1
 
         J_c_clean = torch.where(torch.isfinite(J_cand), J_cand, torch.full_like(J_cand, math.inf))
         best_c = int(J_c_clean.argmin().item())
         best_c_J = float(J_c_clean[best_c].item())
 
         if best_c_J < J_cur:
+            u_prev = u_cur
             u_cur = X_cand[best_c].clone()
             F_cur = F_cand[best_c : best_c + 1]
             J_cur = best_c_J
@@ -933,6 +1013,8 @@ def gn_fd_optimize(
             m_best = cand_mults[best_c]
             a_best = cand_alphas[best_c]
             alpha_hist.append(a_best)
+            raw_step_norms.append(d_base_norm)
+            exec_step_norms.append(float((u_cur - u_prev).double().norm().item()))
             if a_best > 1.0:
                 lam = min(max(lam * 0.5, lam_min), lam_max)
             elif a_best < 1.0:
@@ -948,16 +1030,31 @@ def gn_fd_optimize(
             if reject_retries > cfg.max_reject_retries or lam >= lam_max * 0.5:
                 # If a stencil evaluation beat J_cur, keep it as final best
                 if st_best_J < J_cur and st_best_X is not None and st_best_F is not None:
+                    u_prev = u_cur
                     u_cur = st_best_X
                     F_cur = st_best_F
                     J_cur = st_best_J
                     S_cur = _sims_of(F_cur)
                     accepted += 1
                     alpha_hist.append(0.0)
+                    raw_step_norms.append(d_base_norm)
+                    exec_step_norms.append(float((u_cur - u_prev).double().norm().item()))
                     trace.append((total_rollouts(), J_cur, round(time.time() - t_start, 3)))
                 stop_reason = "rejected"
                 break
             lam = min(lam * 64.0, lam_max)
+
+    gn_ratios = [
+        e / max(r, 1e-9)
+        for a, r, e in zip(alpha_hist, raw_step_norms, exec_step_norms)
+        if a > 0.0
+    ]
+    eff_extrap_ratio = float(sum(gn_ratios) / len(gn_ratios)) if gn_ratios else 0.0
+    alpha_ge4_frac = (
+        float(sum(1 for a in alpha_hist if a >= 4.0) / len(alpha_hist))
+        if alpha_hist
+        else 0.0
+    )
 
     return GNResult(
         best_X=u_cur,
@@ -971,6 +1068,11 @@ def gn_fd_optimize(
         stop_reason=stop_reason,
         trace=trace,
         alpha_hist=alpha_hist,
+        seq_calls=seq_calls,
+        raw_step_norms=raw_step_norms,
+        exec_step_norms=exec_step_norms,
+        eff_extrap_ratio=eff_extrap_ratio,
+        alpha_ge4_frac=alpha_ge4_frac,
     )
 
 
@@ -1234,6 +1336,7 @@ def _build_shaped_objective(
         else problem.score.w
     )
     embed_dim = int(getattr(problem.score, "embed_dim", 1))
+    pw = getattr(problem.score, "pw", None)
     obj = ShapedObjective(
         goal_raw=problem.score.goal,
         view_weights=w_t,
@@ -1243,6 +1346,7 @@ def _build_shaped_objective(
         reg_u=ru,
         reg_smooth=rs,
         reg_curv=rc,
+        pw=pw,
     )
     meta = dict(cost_mode=cm, reg_u=ru, reg_smooth=rs, reg_curv=rc)
     return obj, meta
@@ -1302,6 +1406,11 @@ def plan_gn_fd(problem, x0):
         stop_reason=res.stop_reason,
         alphas=res.alpha_hist,
         step_alphas=list(cfg.step_alphas),
+        seq_calls=res.seq_calls,
+        raw_step_norms=res.raw_step_norms,
+        exec_step_norms=res.exec_step_norms,
+        eff_extrap_ratio=res.eff_extrap_ratio,
+        alpha_ge4_frac=res.alpha_ge4_frac,
         trace=res.trace,
         **obj_meta,
     )
@@ -1448,7 +1557,11 @@ def plan_h_gn(problem, x0):
     z0_raw = core.extract_obs_features(problem.wm_state, problem.device)
     J_v0_init: Optional[float] = None
     if z0_raw is not None:
-        J_v0_init = float((z0_raw[:, 0] - problem.score.goal[:, 0]).abs().mean().item())
+        diff0 = (z0_raw[:, 0] - problem.score.goal[:, 0]).abs()
+        pw = getattr(problem.score, "pw", None)
+        if pw is not None:
+            diff0 = diff0 * pw[:, 0].to(diff0.device)
+        J_v0_init = float(diff0.mean().item())
     if step == 0 or _h_gn_step0_jv0[0] is None:
         _h_gn_step0_jv0[0] = J_v0_init
 

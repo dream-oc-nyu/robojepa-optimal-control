@@ -134,7 +134,7 @@ RUN=$OUT/$SWEEP/$TAG; mkdir -p "$RUN"
 export PLAN_LOG=$RUN/plan_log.jsonl  # one line per planning call (planners.make_planner)
 # from the Slurm job id when there is one: jobs that share a node then never pick the same port
 PORT=${PORT:-$((10000 + ${SLURM_JOB_ID:-$RANDOM} % 20000))}
-export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl CUDA_VISIBLE_DEVICES=${GPU:-0}
+export MUJOCO_GL=${MUJOCO_GL:-egl} PYOPENGL_PLATFORM=${PYOPENGL_PLATFORM:-egl} CUDA_VISIBLE_DEVICES=${GPU:-0}
 export PYTHONPATH="$REPO:$REPO/scripts/deployment:${PYTHONPATH:-}"
 export LOCAL_RANK=0 RANK=0 WORLD_SIZE=1 MASTER_ADDR=localhost MASTER_PORT=$((PORT + 20000))
 
@@ -145,20 +145,33 @@ ln -sf "$SRC/config.json" "$CKPT/config.json"
 ln -sf "$SRC/encoder.pth.tar" "$CKPT/encoder.pth.tar"
 
 TASKS=$(mktemp -d /tmp/robojepa_tasks_XXXXXX)  # the client runs every .json in it, in sorted file order
-for s in $SEEDS; do
-  if [ "$TASK" = push ]; then
-    printf '{"init":{"mode":"init","object_push_task_seed":%d},"goal":{"mode":"goal","object_push_task_seed":%d}}' "$s" "$s" > "$TASKS/ts$s.json"
-  elif [ "$TASK" = objreach ]; then
-    printf '{"init":{"mode":"init","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"},"goal":{"mode":"goal","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"}}' "$OS" "$s" "$OBJECT" "$OS" "$s" "$OBJECT" > "$TASKS/ts$s.json"
-  else
-    printf '{"init":{"mode":"init","seed":%d,"reach_task_seed":%d},"goal":{"mode":"goal","seed":%d,"reach_task_seed":%d}}' "$SCENE" "$s" "$SCENE" "$s" > "$TASKS/ts$s.json"
-  fi
-done
+if [ -n "${SETUP_TUPLES:-}" ]; then
+  for _tup in $SETUP_TUPLES; do
+    IFS=':' read -r _sc _sd _ob <<< "$_tup"
+    if [ "$TASK" = push ]; then
+      printf '{"init":{"mode":"init","object_push_task_seed":%d},"goal":{"mode":"goal","object_push_task_seed":%d}}' "$_sd" "$_sd" > "$TASKS/ts$_sd.json"
+    elif [ "$TASK" = objreach ]; then
+      printf '{"init":{"mode":"init","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"},"goal":{"mode":"goal","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"}}' "$OS" "$_sd" "${_ob:-$OBJECT}" "$OS" "$_sd" "${_ob:-$OBJECT}" > "$TASKS/ts$_sd.json"
+    else
+      printf '{"init":{"mode":"init","seed":%d,"reach_task_seed":%d},"goal":{"mode":"goal","seed":%d,"reach_task_seed":%d}}' "$_sc" "$_sd" "$_sc" "$_sd" > "$TASKS/ts$_sd.json"
+    fi
+  done
+else
+  for s in $SEEDS; do
+    if [ "$TASK" = push ]; then
+      printf '{"init":{"mode":"init","object_push_task_seed":%d},"goal":{"mode":"goal","object_push_task_seed":%d}}' "$s" "$s" > "$TASKS/ts$s.json"
+    elif [ "$TASK" = objreach ]; then
+      printf '{"init":{"mode":"init","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"},"goal":{"mode":"goal","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"}}' "$OS" "$s" "$OBJECT" "$OS" "$s" "$OBJECT" > "$TASKS/ts$s.json"
+    else
+      printf '{"init":{"mode":"init","seed":%d,"reach_task_seed":%d},"goal":{"mode":"goal","seed":%d,"reach_task_seed":%d}}' "$SCENE" "$s" "$SCENE" "$s" > "$TASKS/ts$s.json"
+    fi
+  done
+fi
 export TASK_DIR=$TASKS  # planners.make_planner: which seed each planning call belongs to
 VIEW_W=${VIEW_W:-0.5,0.5}  # the cost's weights of the left and the wrist camera
 { echo "seeds=$SEEDS task=$TASK paper=$PAPER steps=$TOTAL_STEPS scene=$SCENE env_flags=$TASK_FLAGS"
   echo "embodiment=$EMBODIMENT size=$SIZE step=$STEP rollout=$ROLLOUT cem=$CEM_ITERS/$STEP_CEM samples=$SAMPLES x $NUM_BATCHES cutoff=$CUTOFF maxnorm=$MAXNORM"
-  env | grep -E '^(PLANNER|PLAN_[A-Z_]+|MPPI_[A-Z_]+|GN_[A-Z_]+|GD_[A-Z_]+|CMA_[A-Z_]+)=' | sort
+  env | grep -E '^(PLANNER|PLAN_[A-Z0-9_]+|MPPI_[A-Z0-9_]+|GN_[A-Z0-9_]+|GD_[A-Z0-9_]+|CMA_[A-Z0-9_]+)=' | sort
   echo "VIEW_W=$VIEW_W"; } >> "$RUN/config.txt"
 
 # as the official scripts: the reach tasks pass their scene seed and a placeholder inner task, ObjectReach its scene

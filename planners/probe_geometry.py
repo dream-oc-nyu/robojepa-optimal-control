@@ -430,7 +430,7 @@ def _reset_kwargs(task: str, mode: str, seed: int, scene: int, paper: bool, obje
             "object_reach_task_seed": seed,
             "object_reach_object_name": object_name,
         }
-    return {"mode": mode, "seed": scene, "reach_task_seed": seed}
+    return {"mode": mode, "seed": scene, "reach_task_seed": seed, "reach_episode_idx": 0}
 
 
 def _extract_images(obs: dict[str, Any], use_cameras: tuple[int, ...] = (0, 1)) -> dict[str, np.ndarray]:

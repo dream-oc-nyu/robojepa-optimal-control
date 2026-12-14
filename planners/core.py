@@ -59,16 +59,18 @@ def fp32():
 def _rollout(wm_state, a, step_func, device, use_cache, repeat, every=False):
     """actions [n, R, 7] -> features of the last predicted step, [n, V, D] in fp32 (every=True: of every plan step,
     concatenated along the last axis, [n, V, R*D]), in one batch."""
-    history = wm_state.repeat(len(a)).to(device)  # repeat() already casts the features to fp32
+    # Transfer B=1 context once to GPU, then repeat in HBM rather than repeating on CPU and copying N× over PCIe.
+    history = wm_state.to(device).repeat(len(a))  # repeat() casts features to fp32
     if history.cache is not None and not torch.is_autocast_enabled("cuda"):
         # the KV cache was filled under fp16 autocast; in an fp32 region its fp16 keys would meet fp32 queries
         c = history.cache
         c.keys, c.values, c.dtype = [k.float() for k in c.keys], [v.float() for v in c.values], torch.float32
     steps = []
+    batch_arg = max(len(a), 100)
     for h in range(a.shape[1]):
         for _ in range(repeat):
             state, history = step_func(
-                a[:, h : h + 1] / repeat, history, no_grad=True, device=device, use_cache=use_cache, batch=100
+                a[:, h : h + 1] / repeat, history, no_grad=True, device=device, use_cache=use_cache, batch=batch_arg
             )
         steps.append(state.flatten(3, 5)[:, 0].float().to(device))
     del history
@@ -285,13 +287,18 @@ def detect_embodiment_id(world_model=None, wm_state=None, kw=None):
 
 def action_domain(maxnorm, repeat, embodiment=None):
     """The set every planner searches each step's translation in, one rule for all:
+    PLAN_IGNORE_BOX=1: ignore the embodiment clipping box and use the ball of radius PLAN_BALL_R (default maxnorm).
     PLAN_BOX=b > 0: the box [-b, b]^3. PLAN_BOX=0: the ball of radius PLAN_BALL_R (default maxnorm, cem()'s bound).
     Unset: on the unclipped embodiment 3 that ball; otherwise the box the model sees, 0.05 * action_repeat."""
-    raw = os.environ.get("PLAN_BOX", "").strip()
-    if raw:
-        b = float(raw)
+    ignore_raw = os.environ.get("PLAN_IGNORE_BOX", "").strip().lower()
+    if ignore_raw not in ("", "0", "false", "no"):
+        b = 0.0
     else:
-        b = 0.0 if embodiment == 3 else BOX * repeat
+        raw = os.environ.get("PLAN_BOX", "").strip()
+        if raw:
+            b = float(raw)
+        else:
+            b = 0.0 if embodiment == 3 else BOX * repeat
     if b > 0.0:
         return ActionDomain(kind="box", radius=b, box=b, maxnorm=maxnorm, embodiment_id=embodiment)
     raw = os.environ.get("PLAN_BALL_R", "").strip()
