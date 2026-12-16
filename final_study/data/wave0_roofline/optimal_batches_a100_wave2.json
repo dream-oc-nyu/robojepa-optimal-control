@@ -1,0 +1,18 @@
+{
+  "metadata": {
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "precision": "bf16",
+    "source": "Wave 0 A100-40GB compiled profiling (jobs 75320/75331/75332) with safe closed-loop VRAM headroom (~15+ GB margin for ViT-G encoder + RoboCasa EGL)",
+    "notes": "Compiled throughput saturates at B=8..16 across all scales (within 1-9% of peak before OOM); values below are the max safe closed-loop batches without OOM."
+  },
+  "sizes": {
+    "22m":  {"h1": 256, "h5": 64},
+    "50m":  {"h1": 128, "h5": 32},
+    "100m": {"h1": 64,  "h5": 16},
+    "300m": {"h1": 32,  "h5": 16},
+    "1b":   {"h1": 32,  "h5": 8},
+    "2b":   {"h1": 16,  "h5": 4},
+    "4b":   {"h1": 8,   "h5": 4},
+    "8b":   {"h1": 4,   "h5": 2}
+  }
+}

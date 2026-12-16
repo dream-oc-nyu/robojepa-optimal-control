@@ -29,6 +29,8 @@
 # The CEM settings default to the official ones (CEM_ITERS, STEP_CEM, SAMPLES, NUM_BATCHES, CUTOFF).
 set -e
 SIZE=$1; STEP=$2; shift 2; SEEDS="$@"
+# 1B to 8B: plan in fp16 by default, for speed and memory
+case $SIZE in 1b|2b|4b|8b) export PLAN_FP32=${PLAN_FP32:-0} ;; esac
 TASK=${TASK:-reach}
 [ "$TASK" = push ] && SCENE=${SCENE:-4} || SCENE=${SCENE:-0}
 PAPER=${PAPER:-1}
@@ -80,6 +82,10 @@ fi
 export EMBODIMENT
 CEM_ITERS=${CEM_ITERS:-15}; STEP_CEM=${STEP_CEM:-10}; SAMPLES=${SAMPLES:-16}; NUM_BATCHES=${NUM_BATCHES:-64}
 CUTOFF=${CUTOFF:-20}  # CEM's elite count
+# MAXNORM: radius (m) of cem()'s translation ball (the official scripts: 0.3), and of every planner's ball with
+# PLAN_BOX=0. On reach and objreach the model sees each axis as clamp(a / action_repeat / 0.05, -1, 1), so beyond
+# 0.10 m it cannot tell actions apart while the blocking env executes them in full; MAXNORM=0.1 keeps CEM there.
+MAXNORM=${MAXNORM:-0.3}
 export PLANNER=${PLANNER:-cem}
 case "$PLANNER" in
   cem|cem_box)
@@ -126,8 +132,9 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # the repo root
 SWEEP=$TASK; [ "$PAPER" = 1 ] && SWEEP=${TASK}_paper
 RUN=$OUT/$SWEEP/$TAG; mkdir -p "$RUN"
 export PLAN_LOG=$RUN/plan_log.jsonl  # one line per planning call (planners.make_planner)
-PORT=${PORT:-$((7300 + RANDOM % 600))}
-export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl CUDA_VISIBLE_DEVICES=${GPU:-0}
+# from the Slurm job id when there is one: jobs that share a node then never pick the same port
+PORT=${PORT:-$((10000 + ${SLURM_JOB_ID:-$RANDOM} % 20000))}
+export MUJOCO_GL=${MUJOCO_GL:-egl} PYOPENGL_PLATFORM=${PYOPENGL_PLATFORM:-egl} CUDA_VISIBLE_DEVICES=${GPU:-0}
 export PYTHONPATH="$REPO:$REPO/scripts/deployment:${PYTHONPATH:-}"
 export LOCAL_RANK=0 RANK=0 WORLD_SIZE=1 MASTER_ADDR=localhost MASTER_PORT=$((PORT + 20000))
 
@@ -138,20 +145,33 @@ ln -sf "$SRC/config.json" "$CKPT/config.json"
 ln -sf "$SRC/encoder.pth.tar" "$CKPT/encoder.pth.tar"
 
 TASKS=$(mktemp -d /tmp/robojepa_tasks_XXXXXX)  # the client runs every .json in it, in sorted file order
-for s in $SEEDS; do
-  if [ "$TASK" = push ]; then
-    printf '{"init":{"mode":"init","object_push_task_seed":%d},"goal":{"mode":"goal","object_push_task_seed":%d}}' "$s" "$s" > "$TASKS/ts$s.json"
-  elif [ "$TASK" = objreach ]; then
-    printf '{"init":{"mode":"init","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"},"goal":{"mode":"goal","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"}}' "$OS" "$s" "$OBJECT" "$OS" "$s" "$OBJECT" > "$TASKS/ts$s.json"
-  else
-    printf '{"init":{"mode":"init","seed":%d,"reach_task_seed":%d},"goal":{"mode":"goal","seed":%d,"reach_task_seed":%d}}' "$SCENE" "$s" "$SCENE" "$s" > "$TASKS/ts$s.json"
-  fi
-done
+if [ -n "${SETUP_TUPLES:-}" ]; then
+  for _tup in $SETUP_TUPLES; do
+    IFS=':' read -r _sc _sd _ob <<< "$_tup"
+    if [ "$TASK" = push ]; then
+      printf '{"init":{"mode":"init","object_push_task_seed":%d},"goal":{"mode":"goal","object_push_task_seed":%d}}' "$_sd" "$_sd" > "$TASKS/ts$_sd.json"
+    elif [ "$TASK" = objreach ]; then
+      printf '{"init":{"mode":"init","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"},"goal":{"mode":"goal","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"}}' "$OS" "$_sd" "${_ob:-$OBJECT}" "$OS" "$_sd" "${_ob:-$OBJECT}" > "$TASKS/ts$_sd.json"
+    else
+      printf '{"init":{"mode":"init","seed":%d,"reach_task_seed":%d},"goal":{"mode":"goal","seed":%d,"reach_task_seed":%d}}' "$_sc" "$_sd" "$_sc" "$_sd" > "$TASKS/ts$_sd.json"
+    fi
+  done
+else
+  for s in $SEEDS; do
+    if [ "$TASK" = push ]; then
+      printf '{"init":{"mode":"init","object_push_task_seed":%d},"goal":{"mode":"goal","object_push_task_seed":%d}}' "$s" "$s" > "$TASKS/ts$s.json"
+    elif [ "$TASK" = objreach ]; then
+      printf '{"init":{"mode":"init","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"},"goal":{"mode":"goal","seed":%d,"object_reach_task_seed":%d,"object_reach_object_name":"%s"}}' "$OS" "$s" "$OBJECT" "$OS" "$s" "$OBJECT" > "$TASKS/ts$s.json"
+    else
+      printf '{"init":{"mode":"init","seed":%d,"reach_task_seed":%d},"goal":{"mode":"goal","seed":%d,"reach_task_seed":%d}}' "$SCENE" "$s" "$SCENE" "$s" > "$TASKS/ts$s.json"
+    fi
+  done
+fi
 export TASK_DIR=$TASKS  # planners.make_planner: which seed each planning call belongs to
 VIEW_W=${VIEW_W:-0.5,0.5}  # the cost's weights of the left and the wrist camera
 { echo "seeds=$SEEDS task=$TASK paper=$PAPER steps=$TOTAL_STEPS scene=$SCENE env_flags=$TASK_FLAGS"
-  echo "embodiment=$EMBODIMENT size=$SIZE step=$STEP rollout=$ROLLOUT cem=$CEM_ITERS/$STEP_CEM samples=$SAMPLES x $NUM_BATCHES cutoff=$CUTOFF"
-  env | grep -E '^(PLANNER|PLAN_[A-Z_]+|MPPI_[A-Z_]+|GN_[A-Z_]+|GD_[A-Z_]+|CMA_[A-Z_]+)=' | sort
+  echo "embodiment=$EMBODIMENT size=$SIZE step=$STEP rollout=$ROLLOUT cem=$CEM_ITERS/$STEP_CEM samples=$SAMPLES x $NUM_BATCHES cutoff=$CUTOFF maxnorm=$MAXNORM"
+  env | grep -E '^(PLANNER|PLAN_[A-Z0-9_]+|MPPI_[A-Z0-9_]+|GN_[A-Z0-9_]+|GD_[A-Z0-9_]+|CMA_[A-Z0-9_]+)=' | sort
   echo "VIEW_W=$VIEW_W"; } >> "$RUN/config.txt"
 
 # as the official scripts: the reach tasks pass their scene seed and a placeholder inner task, ObjectReach its scene
@@ -193,7 +213,7 @@ python "$HERE/planners/run_client.py" \
   --embed_dim 1664 --image_size 240 320 --use_cameras 0 1 --camera_id 0 2 \
   --embodiment_id $EMBODIMENT --task_path "$TASKS" --episodes 1 --init_ep 0 \
   --total_steps $TOTAL_STEPS --rollout $ROLLOUT --cem $CEM_ITERS --step_cem $STEP_CEM --cutoff $CUTOFF \
-  --samples $SAMPLES --num_batches $NUM_BATCHES --maxnorm 0.3 --maxgripper 0.99 \
+  --samples $SAMPLES --num_batches $NUM_BATCHES --maxnorm $MAXNORM --maxgripper 0.99 \
   --robot_init_std 0.3 --gripper_init_std 0.8 \
   --momentum_std 0.70 --momentum_mean_gripper 0.15 --momentum_std_gripper 0.45 \
   --execution_prefix 1 --closed_loop_context_len 2 --gamma 0.99 \
